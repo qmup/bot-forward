@@ -34,17 +34,21 @@ function formatPickLabel(pick) {
   return pair || pick.team || "Kèo";
 }
 
+function shortDisplayTeam(name) {
+  return String(name || "").replace(/\s+FC$/i, "").trim();
+}
+
 function formatGradedMessage(gradedItems) {
   return gradedItems
     .map(({ pick, match, grade }) => {
       const label = formatPickLabel(pick);
       const stars = formatStars(pick.stars);
       const badge = OUTCOME_BADGE[grade.outcome] || grade.outcome;
-      const suffix =
-        grade.outcome === "NEEDS_LINE"
-          ? ` (${match.homeGoals}-${match.awayGoals})`
-          : "";
-      return `+ ${label} (${stars}): ${badge}${suffix}`;
+      const score = `${match.homeGoals}-${match.awayGoals}`;
+      const matchScore = pick.teamRaw
+        ? `${shortDisplayTeam(match.homeTeam)} ${score} ${shortDisplayTeam(match.awayTeam)}`
+        : score;
+      return `+ ${label} (${stars}): ${badge} | ${matchScore}`;
     })
     .join("\n");
 }
