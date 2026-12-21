@@ -34,28 +34,65 @@ function stripDiacritics(str) {
     .replace(/ß/g, "ss");
 }
 
+const RESERVE_TEAM_RE =
+  /(?:^|\s)(?:ii|iii|u17|u18|u19|u20|u21|u23|jong|reserves|castilla)(?:\s|$)|\s+b$/i;
+
+function hasReserveMarker(raw) {
+  const s = stripDiacritics(String(raw || "")).trim();
+  if (/^willem\s+ii\b/i.test(s)) return false;
+  return RESERVE_TEAM_RE.test(s);
+}
+
+function resolveCanonicalTeam(raw) {
+  if (!raw) return null;
+  const cleaned = normalizeWhitespace(raw)
+    .replace(/^[.,:;\-–—\s]+|[.,:;\-–—\s]+$/g, "")
+    .replace(/^trận\s+/i, "");
+  if (!cleaned) return null;
+
+  const key = cleaned.toLowerCase();
+  if (aliases[key]) return aliases[key];
+
+  const asciiKey = stripDiacritics(key);
+  if (asciiKey.length >= 3 && aliases[asciiKey] && key === asciiKey) {
+    return aliases[asciiKey];
+  }
+  if (asciiKey.length >= 4 && aliases[asciiKey]) {
+    return aliases[asciiKey];
+  }
+
+  if (hasReserveMarker(cleaned)) {
+    return null;
+  }
+
+  const stripped = asciiKey
+    .replace(/^\d+\.\s*/, "")
+    .replace(
+      /\b(fc|cf|sc|ac|as|afc|bk|fk|if|sk|ud|cd|rc|rcd|ca|sv|fsv|vfb|vfl|rb|tsg|ss|ssc|us|sd|kv|krc|kaa|kvc|osc|bsc|ogc|aj|es|gd|cs|sl|cp|bc|cfc|jk)\b/g,
+      " "
+    )
+    .replace(/\b(1846|1899|1901|1907|1909|1913|1963|04|05|07|29|96|98)\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+  if (stripped.length >= 3 && aliases[stripped]) {
+    return aliases[stripped];
+  }
+
+  return null;
+}
+
 function normalizeTeam(raw) {
   if (!raw) return null;
   const cleaned = normalizeWhitespace(raw)
     .replace(/^[.,:;\-–—\s]+|[.,:;\-–—\s]+$/g, "")
     .replace(/^trận\s+/i, "");
   if (!cleaned) return null;
-  const key = cleaned.toLowerCase();
-  if (aliases[key]) return aliases[key];
-  const asciiKey = stripDiacritics(key);
-  if (asciiKey.length >= 4 && aliases[asciiKey]) {
-    return aliases[asciiKey];
-  }
-  return cleaned;
+  return resolveCanonicalTeam(cleaned) || cleaned;
 }
 
 function isKnownTeam(raw) {
-  if (!raw) return false;
-  const cleaned = normalizeWhitespace(raw)
-    .replace(/^[.,:;\-–—\s]+|[.,:;\-–—\s]+$/g, "")
-    .replace(/^trận\s+/i, "")
-    .toLowerCase();
-  return Object.prototype.hasOwnProperty.call(aliases, cleaned);
+  return resolveCanonicalTeam(raw) != null;
 }
 
 function parseNumber(str) {
@@ -424,8 +461,18 @@ function cleanTeamKey(name) {
 
 function teamsMatch(pickTeam, apiTeam) {
   if (!pickTeam || !apiTeam) return false;
-  const a = cleanTeamKey(pickTeam);
-  const b = cleanTeamKey(apiTeam);
+  if (hasReserveMarker(pickTeam) !== hasReserveMarker(apiTeam)) {
+    return false;
+  }
+
+  const canonA = resolveCanonicalTeam(pickTeam);
+  const canonB = resolveCanonicalTeam(apiTeam);
+  if (canonA && canonB) {
+    return canonA === canonB;
+  }
+
+  const a = cleanTeamKey(canonA || pickTeam);
+  const b = cleanTeamKey(canonB || apiTeam);
   if (!a || !b) return false;
   if (a === b) return true;
   if (a.length >= 4 && b.includes(a)) return true;

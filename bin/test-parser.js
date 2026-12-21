@@ -148,6 +148,23 @@ function runGraderUnitTests() {
   assert(teamsMatch("Athletic Bilbao", "Athletic Club"));
   assert(teamsMatch("Bayern Munich", "FC Bayern München"));
   assert(teamsMatch("Bodo/Glimt", "Bodø/Glimt"));
+  assert(teamsMatch("Koln", "FC Cologne"));
+  assert(teamsMatch("1. FC Köln", "FC Cologne"));
+  assert(teamsMatch("USG", "Union St.-Gilloise"));
+  assert(teamsMatch("Hearts", "Heart of Midlothian"));
+  assert(teamsMatch("Estrela", "Amadora"));
+  assert(teamsMatch("Guimaraes", "Vitória SC"));
+  assert(teamsMatch("Shakhtar", "Shaktar"));
+  assert(teamsMatch("HSV", "Hamburg SV"));
+  assert(teamsMatch("QPR", "Queens Park Rangers"));
+  assert(teamsMatch("AZ", "AZ Alkmaar"));
+  // Ensure distinct clubs sharing prefixes/cities never false-match
+  assert(!teamsMatch("Paris FC", "Paris Saint-Germain"));
+  assert(!teamsMatch("Deportivo", "Alavés"));
+  assert(!teamsMatch("Dundee", "Dundee United"));
+  assert(!teamsMatch("FC Tokyo", "Tokyo Verdy"));
+  assert(!teamsMatch("Inter", "Inter Miami"));
+  assert(!teamsMatch("Real Sociedad", "Real Sociedad II"));
   console.log("✅ Parser star-update & alias matching tests passed");
 }
 
