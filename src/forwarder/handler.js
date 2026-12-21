@@ -14,22 +14,27 @@ const {
 
 async function sendTextMessageToTargets(client, msg, linkPreview) {
   const text = getText(msg);
+  const sentIds = {};
 
   if (!text) {
-    return;
+    return sentIds;
   }
 
   for (const target of TARGETS) {
-    await client.sendMessage(target, {
+    const sent = await client.sendMessage(target, {
       message: text,
       formattingEntities: msg.entities || undefined,
       linkPreview,
     });
+    if (sent?.id) sentIds[String(target)] = sent.id;
   }
+
+  return sentIds;
 }
 
 async function sendPhotoToTargets(client, msg) {
   const text = getText(msg);
+  const sentIds = {};
 
   console.log(`Downloading photo ${msg.id}...`);
 
@@ -41,27 +46,34 @@ async function sendPhotoToTargets(client, msg) {
   for (const target of TARGETS) {
     const file = new CustomFile(fileName, buffer.length, "", buffer);
 
-    await client.sendFile(target, {
+    const sent = await client.sendFile(target, {
       file,
       caption: text,
       formattingEntities: msg.entities || undefined,
       forceDocument: false,
     });
+    if (sent?.id) sentIds[String(target)] = sent.id;
   }
+
+  return sentIds;
 }
 
 async function sendOversizeNoticeToTargets(client, msg, size) {
   const text = getText(msg);
+  const sentIds = {};
   const sizeMb = (size / 1024 / 1024).toFixed(1);
   const notice = `📎 File lớn (${sizeMb} MB), xem trong nhóm gốc: ${messageLink(msg.chatId, msg.id)}`;
 
   for (const target of TARGETS) {
-    await client.sendMessage(target, {
+    const sent = await client.sendMessage(target, {
       message: text ? `${text}\n\n${notice}` : notice,
       formattingEntities: text ? msg.entities || undefined : undefined,
       linkPreview: false,
     });
+    if (sent?.id) sentIds[String(target)] = sent.id;
   }
+
+  return sentIds;
 }
 
 async function sendDocumentToTargets(client, msg, maxFileBytes) {
@@ -76,8 +88,7 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
 
   if (size > maxFileBytes) {
     console.log(`Document ${msg.id} is ${size} bytes, sending link instead`);
-    await sendOversizeNoticeToTargets(client, msg, size);
-    return;
+    return sendOversizeNoticeToTargets(client, msg, size);
   }
 
   const info = getDocumentInfo(document);
@@ -99,10 +110,12 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
   const shouldForceDocument =
     !info.isVideo && !info.isAudio && !info.isAnimated && !info.isSticker;
 
+  const sentIds = {};
+
   for (const target of TARGETS) {
     const file = new CustomFile(fileName, buffer.length, "", buffer);
 
-    await client.sendFile(target, {
+    const sent = await client.sendFile(target, {
       file,
       caption: text,
       formattingEntities: msg.entities || undefined,
@@ -114,18 +127,24 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
         info.isVideo &&
         (info.supportsStreaming || document.mimeType === "video/mp4"),
     });
+    if (sent?.id) sentIds[String(target)] = sent.id;
   }
+
+  return sentIds;
 }
 
 async function sendOtherMediaToTargets(client, msg) {
+  const sentIds = {};
   for (const target of TARGETS) {
-    await client.sendMessage(target, {
+    const sent = await client.sendMessage(target, {
       message: msg,
     });
+    if (sent?.id) sentIds[String(target)] = sent.id;
   }
+  return sentIds;
 }
 
-async function capturePicksFromMessage(msg, text) {
+async function capturePicksFromMessage(msg, text, forwardedMessageIds = {}) {
   if (!text) return;
   try {
     const parsed = parseMessage({
@@ -136,6 +155,11 @@ async function capturePicksFromMessage(msg, text) {
       text,
     });
     if (parsed.picks.length || parsed.upgrades.length) {
+      if (Object.keys(forwardedMessageIds).length) {
+        for (const pick of parsed.picks) {
+          pick.forwardedMessageIds = { ...forwardedMessageIds };
+        }
+      }
       const res = await recordParsedEvents(parsed);
       console.log(
         `Captured picks from msg ${msg.id}: +${res.added} pick(s), ${res.upgraded} upgrade(s)`
@@ -158,7 +182,7 @@ async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
     media: msg.media?.className || msg.media?.constructor?.name || null,
   });
 
-  await capturePicksFromMessage(msg, text);
+  let sentIds = {};
 
   if (!msg.media) {
     if (!text) {
@@ -166,35 +190,27 @@ async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
       return;
     }
 
-    await sendTextMessageToTargets(client, msg, false);
+    sentIds = await sendTextMessageToTargets(client, msg, false);
     console.log(`Forwarded text message ${msg.id}`);
-    return;
-  }
-
-  if (msg.media instanceof Api.MessageMediaWebPage) {
-    await sendTextMessageToTargets(client, msg, true);
+  } else if (msg.media instanceof Api.MessageMediaWebPage) {
+    sentIds = await sendTextMessageToTargets(client, msg, true);
     console.log(`Forwarded web preview message ${msg.id}`);
-    return;
-  }
-
-  if (msg.media instanceof Api.MessageMediaPhoto) {
-    await sendPhotoToTargets(client, msg);
+  } else if (msg.media instanceof Api.MessageMediaPhoto) {
+    sentIds = await sendPhotoToTargets(client, msg);
     console.log(`Forwarded photo ${msg.id}`);
-    return;
-  }
-
-  if (msg.media instanceof Api.MessageMediaDocument) {
-    await sendDocumentToTargets(client, msg, maxFileBytes);
+  } else if (msg.media instanceof Api.MessageMediaDocument) {
+    sentIds = await sendDocumentToTargets(client, msg, maxFileBytes);
     console.log(`Forwarded document/media ${msg.id}`);
-    return;
+  } else {
+    console.log(
+      `Other media type: ${msg.media.className || msg.media.constructor?.name}`
+    );
+
+    sentIds = await sendOtherMediaToTargets(client, msg);
+    console.log(`Forwarded other media ${msg.id}`);
   }
 
-  console.log(
-    `Other media type: ${msg.media.className || msg.media.constructor?.name}`
-  );
-
-  await sendOtherMediaToTargets(client, msg);
-  console.log(`Forwarded other media ${msg.id}`);
+  await capturePicksFromMessage(msg, text, sentIds);
 }
 
 module.exports = { handleMessage };

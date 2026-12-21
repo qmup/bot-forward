@@ -110,6 +110,11 @@
       "type": "boolean",
       "description": "True nếu dòng kèo có ghi chú '. Phụ' / '. Phụ ấy'"
     },
+    "forwardedMessageIds": {
+      "type": "object",
+      "additionalProperties": { "type": "integer" },
+      "description": "Map targetChatId -> messageId đã forward để bot reply trực tiếp khi trả kết quả"
+    },
     "dedupeKey": {
       "type": "string"
     }

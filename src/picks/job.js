@@ -94,7 +94,37 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
 
     try {
       for (const target of config.TARGETS) {
-        await client.sendMessage(target, { message: text });
+        const targetKey = String(target);
+        const byReply = new Map();
+
+        for (const item of gradedItems) {
+          const replyTo = item.pick.forwardedMessageIds?.[targetKey] || null;
+          const bucketKey = replyTo ?? "none";
+          if (!byReply.has(bucketKey)) {
+            byReply.set(bucketKey, { replyTo, items: [] });
+          }
+          byReply.get(bucketKey).items.push(item);
+        }
+
+        for (const { replyTo, items } of byReply.values()) {
+          const msgText = formatGradedMessage(items);
+          try {
+            await client.sendMessage(target, {
+              message: msgText,
+              replyTo: replyTo || undefined,
+            });
+          } catch (err) {
+            if (replyTo) {
+              console.warn(
+                `Reply to ${replyTo} in ${target} failed (${err?.message || err}), sending without replyTo`
+              );
+              await client.sendMessage(target, { message: msgText });
+            } else {
+              throw err;
+            }
+          }
+        }
+
         console.log(`Sent graded picks to ${target}`);
       }
     } finally {
