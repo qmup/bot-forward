@@ -1,6 +1,8 @@
 const { Api } = require("telegram");
 const { CustomFile } = require("telegram/client/uploads");
 const { TARGETS } = require("../config");
+const { parseMessage } = require("../picks/parser");
+const { recordParsedEvents } = require("../picks/store");
 const {
   getText,
   getDocumentSize,
@@ -123,6 +125,27 @@ async function sendOtherMediaToTargets(client, msg) {
   }
 }
 
+async function capturePicksFromMessage(msg, text) {
+  if (!text) return;
+  try {
+    const parsed = parseMessage({
+      id: msg.id,
+      date: msg.date
+        ? new Date(msg.date * 1000).toISOString()
+        : new Date().toISOString(),
+      text,
+    });
+    if (parsed.picks.length || parsed.upgrades.length) {
+      const res = await recordParsedEvents(parsed);
+      console.log(
+        `Captured picks from msg ${msg.id}: +${res.added} pick(s), ${res.upgraded} upgrade(s)`
+      );
+    }
+  } catch (err) {
+    console.error(`Pick capture failed for msg ${msg.id}:`, err?.message || err);
+  }
+}
+
 async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
   if (!msg) return;
 
@@ -134,6 +157,8 @@ async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
     text: text.length > 100 ? `${text.substring(0, 100)}...` : text,
     media: msg.media?.className || msg.media?.constructor?.name || null,
   });
+
+  await capturePicksFromMessage(msg, text);
 
   if (!msg.media) {
     if (!text) {

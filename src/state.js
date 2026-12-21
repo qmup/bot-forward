@@ -43,4 +43,37 @@ async function releaseLock(key, token) {
   }
 }
 
-module.exports = { getNumber, setNumber, acquireLock, releaseLock };
+function hasRedis() {
+  const url =
+    process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token =
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  return Boolean(url && token);
+}
+
+async function getJson(key, fallback = null) {
+  const value = await getRedis().get(key);
+  if (value == null) return fallback;
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return value;
+}
+
+async function setJson(key, value) {
+  await getRedis().set(key, JSON.stringify(value));
+}
+
+module.exports = {
+  hasRedis,
+  getNumber,
+  setNumber,
+  getJson,
+  setJson,
+  acquireLock,
+  releaseLock,
+};

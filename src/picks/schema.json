@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bot-forward.local/schemas/pick.schema.json",
+  "title": "Standardized Telegram Football Pick",
+  "description": "Chuẩn dữ liệu cho kèo bóng đá trích xuất từ tin nhắn Telegram có gắn sao.",
+  "type": "object",
+  "required": [
+    "eventType",
+    "messageId",
+    "date",
+    "rawLine",
+    "pickType",
+    "stars",
+    "period",
+    "isLive",
+    "isSubPick",
+    "dedupeKey"
+  ],
+  "properties": {
+    "eventType": {
+      "type": "string",
+      "enum": ["PICK", "STAR_UPGRADE"]
+    },
+    "messageId": {
+      "type": "integer"
+    },
+    "date": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "dateVn": {
+      "type": ["string", "null"]
+    },
+    "rawLine": {
+      "type": "string"
+    },
+    "matchHeader": {
+      "type": ["string", "null"],
+      "description": "Dòng tiêu đề trận gần nhất trong cùng tin nhắn (nếu có), vd: '✅19h00: Villarreal - Levante'"
+    },
+    "kickoffTimeVn": {
+      "type": ["string", "null"],
+      "description": "Giờ đá theo giờ VN trích từ matchHeader, vd: '19:00'"
+    },
+    "matchTeams": {
+      "type": ["array", "null"],
+      "items": { "type": "string" },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Cặp đội [home, away] đã chuẩn hóa nếu trích được từ header hoặc ngay trong dòng kèo"
+    },
+    "pickType": {
+      "type": "string",
+      "enum": [
+        "HANDICAP",
+        "GET_POINT",
+        "WIN",
+        "BIG_WIN",
+        "DRAW_OR_WIN",
+        "NO_HEAVY_LOSS",
+        "GOALS_OVER",
+        "GOALS_UNDER",
+        "DRAW_1X2",
+        "PENALTY",
+        "LIVE_TEAM"
+      ]
+    },
+    "teamRaw": {
+      "type": ["string", "null"],
+      "description": "Tên đội gốc trong tin nhắn (null nếu là kèo Tài/Xỉu hoặc Hoà châu Âu)"
+    },
+    "team": {
+      "type": ["string", "null"],
+      "description": "Tên đội chuẩn hóa tiếng Anh theo team-aliases.json"
+    },
+    "handicap": {
+      "type": ["number", "null"],
+      "description": "Tỷ lệ chấp châu Á dạng thập phân (vd: +3/4 -> 0.75, -1 1/4 -> -1.25)"
+    },
+    "goalLine": {
+      "type": ["number", "null"],
+      "description": "Mốc bàn thắng cho GOALS_OVER / GOALS_UNDER (vd: 2.5, 2, 3, 0.5; null nếu chỉ nói 'Ít bàn')"
+    },
+    "maxLossMargin": {
+      "type": ["integer", "null"],
+      "description": "Số bàn thua tối đa cho NO_HEAVY_LOSS (vd: 2 nếu nói 'ko thua nhiều hơn 2 bàn cách biệt')"
+    },
+    "stars": {
+      "type": "number",
+      "minimum": 0.5,
+      "maximum": 10
+    },
+    "initialStars": {
+      "type": ["number", "null"],
+      "description": "Số sao ban đầu trước khi có tin nâng cấp sao (nếu được nâng cấp)"
+    },
+    "period": {
+      "type": "string",
+      "enum": ["FT", "ET", "PEN"],
+      "description": "FT: 90 phút chính thức, ET: hiệp phụ, PEN: luân lưu"
+    },
+    "isLive": {
+      "type": "boolean"
+    },
+    "liveScore": {
+      "type": ["string", "null"],
+      "description": "Tỷ số tại thời điểm lên kèo live, vd: '1-0', '0-1', '1-1'"
+    },
+    "isSubPick": {
+      "type": "boolean",
+      "description": "True nếu dòng kèo có ghi chú '. Phụ' / '. Phụ ấy'"
+    },
+    "dedupeKey": {
+      "type": "string"
+    }
+  }
+}

@@ -12,15 +12,6 @@ const TARGET_GROUP_ID = 1078433024;
 
 const TARGETS = [TARGET_USER_ID, TARGET_GROUP_ID];
 
-const COMPETITIONS = [
-  { code: "CL", title: "🏆 Champions League" },
-  { code: "PL", title: "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League" },
-  { code: "PD", title: "🇪🇸 La Liga" },
-  { code: "SA", title: "🇮🇹 Serie A" },
-  { code: "BL1", title: "🇩🇪 Bundesliga" },
-  { code: "FL1", title: "🇫🇷 Ligue 1" },
-];
-
 const TIMEZONE = "Asia/Ho_Chi_Minh";
 
 // Polling mode (Vercel): keeps each run well inside the Hobby 300s limit.
@@ -38,7 +29,6 @@ module.exports = {
   footballDataToken: process.env.FOOTBALL_DATA_TOKEN,
   SOURCE_GROUP_ID,
   TARGETS,
-  COMPETITIONS,
   TIMEZONE,
   POLL_MAX_MESSAGES,
   POLL_MAX_FILE_BYTES,

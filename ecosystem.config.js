@@ -6,10 +6,10 @@ module.exports = {
       cwd: __dirname,
     },
     {
-      name: "football-results",
-      script: "bin/football.js",
+      name: "pick-grader",
+      script: "bin/grade.js",
       cwd: __dirname,
-      cron_restart: "0 8 * * *",
+      cron_restart: "*/15 18-23,0-5 * * *",
       autorestart: false,
     },
   ],

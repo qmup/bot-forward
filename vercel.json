@@ -11,10 +11,10 @@
       "path": "/api/forward",
       "requestMethod": "GET"
     },
-    "football-results": {
-      "schedule": "0 8 * * *",
+    "pick-grader": {
+      "schedule": "*/15 18-23,0-5 * * *",
       "timezone": "Asia/Ho_Chi_Minh",
-      "path": "/api/football",
+      "path": "/api/grade",
       "requestMethod": "GET"
     }
   }

@@ -1,0 +1,181 @@
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const { parseMessage, parseMessages, isKnownTeam } = require("../src/picks/parser");
+const { gradePick } = require("../src/picks/grader");
+
+const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
+const OUT_PATH = path.join(__dirname, "..", "tmp", "parsed-picks.json");
+
+function runGraderUnitTests() {
+  const cases = [
+    {
+      name: "Handicap +0.75 lose by 1 -> HALF_LOSS",
+      pick: { pickType: "HANDICAP", team: "West Ham United", handicap: 0.75 },
+      result: { homeTeam: "Brentford", awayTeam: "West Ham United", homeGoals: 2, awayGoals: 1 },
+      expected: "HALF_LOSS",
+    },
+    {
+      name: "Handicap -0.75 win by 1 -> HALF_WIN",
+      pick: { pickType: "HANDICAP", team: "AC Milan", handicap: -0.75 },
+      result: { homeTeam: "Sassuolo", awayTeam: "AC Milan", homeGoals: 0, awayGoals: 1 },
+      expected: "HALF_WIN",
+    },
+    {
+      name: "Handicap -1 win by 1 -> DRAW",
+      pick: { pickType: "HANDICAP", team: "AFC Bournemouth", handicap: -1 },
+      result: { homeTeam: "AFC Bournemouth", awayTeam: "Crystal Palace", homeGoals: 1, awayGoals: 0 },
+      expected: "DRAW",
+    },
+    {
+      name: "Handicap +0.25 draw -> HALF_WIN",
+      pick: { pickType: "HANDICAP", team: "Girona", handicap: 0.25 },
+      result: { homeTeam: "Girona", awayTeam: "Sevilla", homeGoals: 1, awayGoals: 1 },
+      expected: "HALF_WIN",
+    },
+    {
+      name: "GET_POINT draw -> WIN (APPROX)",
+      pick: { pickType: "GET_POINT", team: "Levante" },
+      result: { homeTeam: "Villarreal", awayTeam: "Levante", homeGoals: 1, awayGoals: 1 },
+      expected: "WIN",
+    },
+    {
+      name: "WIN team wins -> WIN",
+      pick: { pickType: "WIN", team: "RB Leipzig" },
+      result: { homeTeam: "RB Leipzig", awayTeam: "Augsburg", homeGoals: 2, awayGoals: 0 },
+      expected: "WIN",
+    },
+    {
+      name: "DRAW_OR_WIN draw -> DRAW",
+      pick: { pickType: "DRAW_OR_WIN", team: "Nottingham Forest" },
+      result: { homeTeam: "Nottingham Forest", awayTeam: "Everton", homeGoals: 0, awayGoals: 0 },
+      expected: "DRAW",
+    },
+    {
+      name: "NO_HEAVY_LOSS max 2 lose by 2 -> DRAW",
+      pick: { pickType: "NO_HEAVY_LOSS", team: "Werder Bremen", maxLossMargin: 2 },
+      result: { homeTeam: "Bayern Munich", awayTeam: "Werder Bremen", homeGoals: 2, awayGoals: 0 },
+      expected: "DRAW",
+    },
+    {
+      name: "GOALS_UNDER Tối đa 2 bàn with 2 goals -> WIN",
+      pick: { pickType: "GOALS_UNDER", goalLine: 2, rawLine: "Tối đa 2 bàn Sunderland - Arsenal (1,5⭐️)" },
+      result: { homeTeam: "Sunderland", awayTeam: "Arsenal", homeGoals: 1, awayGoals: 1 },
+      expected: "WIN",
+    },
+    {
+      name: "GOALS_OVER 2.5 with 3 goals -> WIN",
+      pick: { pickType: "GOALS_OVER", goalLine: 2.5 },
+      result: { homeTeam: "Norway", awayTeam: "Senegal", homeGoals: 2, awayGoals: 1 },
+      expected: "WIN",
+    },
+    {
+      name: "DRAW_1X2 draw -> WIN",
+      pick: { pickType: "DRAW_1X2" },
+      result: { homeTeam: "Leeds United", awayTeam: "Tottenham Hotspur", homeGoals: 1, awayGoals: 1 },
+      expected: "WIN",
+    },
+  ];
+
+  for (const tc of cases) {
+    const actual = gradePick(tc.pick, tc.result);
+    assert.strictEqual(
+      actual.outcome,
+      tc.expected,
+      `Failed [${tc.name}]: expected ${tc.expected}, got ${actual.outcome} (${actual.reason})`
+    );
+  }
+
+  console.log(`✅ Grader unit tests passed: ${cases.length}/${cases.length}`);
+}
+
+function runHistoricalBenchmark() {
+  if (!fs.existsSync(STARRED_PATH)) {
+    console.log("⚠️ tmp/starred.json not found, skipping historical benchmark.");
+    return;
+  }
+
+  const data = JSON.parse(fs.readFileSync(STARRED_PATH, "utf8"));
+  const { picks, upgrades, duplicatesRemoved } = parseMessages(data.messages);
+
+  // Find any lines with (X⭐) that were NOT recap and NOT parsed
+  const RATING_RE = /\(\s*([0-9]+(?:[.,][0-9]+)?)\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?\s*\)/u;
+  const RECAP_RE = /^[+\-•👉]\s*(?:\d+\/\d+\s*:\s*)?.*\(\s*[0-9.,]+\s*⭐\uFE0F?\s*\)\s*[:：]/u;
+  const missed = [];
+  for (const msg of data.messages) {
+    const res = parseMessage(msg);
+    const msgParsedLines = new Set(res.picks.map((p) => p.rawLine));
+    const lines = msg.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      if (!RATING_RE.test(line)) continue;
+      if (RECAP_RE.test(line)) continue;
+      if (!msgParsedLines.has(line)) {
+        missed.push({ id: msg.id, dateVn: msg.dateVn, line });
+      }
+    }
+  }
+
+  const byType = {};
+  const unknownTeams = new Set();
+  let teamPickCount = 0;
+  let knownTeamCount = 0;
+
+  for (const p of picks) {
+    byType[p.pickType] = (byType[p.pickType] || 0) + 1;
+    if (p.teamRaw) {
+      teamPickCount += 1;
+      if (isKnownTeam(p.teamRaw)) {
+        knownTeamCount += 1;
+      } else {
+        unknownTeams.add(p.teamRaw);
+      }
+    }
+  }
+
+  const upgradedPicks = picks.filter((p) => p.initialStars != null);
+
+  fs.writeFileSync(
+    OUT_PATH,
+    JSON.stringify(
+      {
+        generatedAt: new Date().toISOString(),
+        sourceMessages: data.messages.length,
+        totalPicks: picks.length,
+        duplicatesRemoved,
+        upgradesFound: upgrades.length,
+        upgradesApplied: upgradedPicks.length,
+        byType,
+        picks,
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  console.log("\n=== HISTORICAL BENCHMARK (tmp/starred.json) ===");
+  console.log(`Messages scanned   : ${data.messages.length}`);
+  console.log(`Parsed picks       : ${picks.length}`);
+  console.log(`Duplicates removed : ${duplicatesRemoved}`);
+  console.log(`Star upgrades      : ${upgrades.length} found, ${upgradedPicks.length} applied to picks`);
+  console.log(
+    `Team alias coverage: ${knownTeamCount}/${teamPickCount} (${((knownTeamCount / teamPickCount) * 100).toFixed(2)}%)`
+  );
+  console.log(`Unknown teams      : ${unknownTeams.size > 0 ? [...unknownTeams].join(", ") : "NONE"}`);
+  console.log("\nBreakdown by pickType:");
+  console.table(byType);
+
+  // Filter out expected duplicates and long narrative commentary from missed
+  const trueMissed = missed.filter(
+    (m) => m.line.length <= 120 && !/(?:đúng|sai)\s+\d+%/i.test(m.line)
+  );
+  console.log(`Unparsed candidate lines (excluding duplicates/commentary): ${trueMissed.length}`);
+  if (trueMissed.length > 0) {
+    trueMissed.forEach((m) => console.log(`  [${m.id}] ${m.line}`));
+  }
+
+  console.log(`\nSaved standardized picks to: ${OUT_PATH}`);
+}
+
+runGraderUnitTests();
+runHistoricalBenchmark();
