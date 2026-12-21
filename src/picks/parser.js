@@ -381,9 +381,31 @@ function parseMessages(messages) {
   return { picks, upgrades, duplicatesRemoved };
 }
 
+function cleanTeamKey(name) {
+  return normalizeTeam(name || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\b(fc|cf|sc|ac|as|afc|bk|fk|if|sk|ud|cd|rc|sv|vfb|vfl|rb|tsg|ss|ssc|us|sd)\b/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function teamsMatch(pickTeam, apiTeam) {
+  if (!pickTeam || !apiTeam) return false;
+  const a = cleanTeamKey(pickTeam);
+  const b = cleanTeamKey(apiTeam);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 4 && b.includes(a)) return true;
+  if (b.length >= 4 && a.includes(b)) return true;
+  return false;
+}
+
 module.exports = {
   normalizeTeam,
   isKnownTeam,
+  teamsMatch,
   parseFractionNumber,
   parseMatchHeader,
   parseMessage,

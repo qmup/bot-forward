@@ -1,5 +1,5 @@
 const config = require("../config");
-const { normalizeTeam } = require("./parser");
+const { teamsMatch } = require("./parser");
 
 const ESPN_HEADER_URL =
   "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=soccer";
@@ -16,25 +16,6 @@ function parseSpreadLine(val) {
   if (val == null || val === "OFF") return null;
   const n = Number(String(val).replace(/^[ou]/i, ""));
   return Number.isFinite(n) ? n : null;
-}
-
-function cleanTeamKey(name) {
-  return normalizeTeam(name || "")
-    .toLowerCase()
-    .replace(/\b(fc|cf|sc|ac|as|afc|bk|fk|if|sk|ud|cd|rc|sv|vfb|vfl|rb|tsg|ss|ssc|us|sd)\b/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function teamsMatch(pickTeam, apiTeam) {
-  if (!pickTeam || !apiTeam) return false;
-  const a = cleanTeamKey(pickTeam);
-  const b = cleanTeamKey(apiTeam);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  if (a.length >= 4 && b.includes(a)) return true;
-  if (b.length >= 4 && a.includes(b)) return true;
-  return false;
 }
 
 async function fetchEspnMatches(dateStr) {

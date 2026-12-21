@@ -75,6 +75,18 @@ function runGraderUnitTests() {
       result: { homeTeam: "Leeds United", awayTeam: "Tottenham Hotspur", homeGoals: 1, awayGoals: 1 },
       expected: "WIN",
     },
+    {
+      name: "GET_POINT matches API team name with FC suffix (Central Coast Mariners FC)",
+      pick: { pickType: "GET_POINT", team: "Central Coast Mariners" },
+      result: { homeTeam: "Macarthur FC", awayTeam: "Central Coast Mariners FC", homeGoals: 2, awayGoals: 3 },
+      expected: "WIN",
+    },
+    {
+      name: "WIN matches API team name with accents (Atlético Madrid)",
+      pick: { pickType: "WIN", team: "Atletico Madrid" },
+      result: { homeTeam: "Celta Vigo", awayTeam: "Atlético Madrid", homeGoals: 0, awayGoals: 2 },
+      expected: "WIN",
+    },
   ];
 
   for (const tc of cases) {

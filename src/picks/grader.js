@@ -1,4 +1,4 @@
-const { normalizeTeam } = require("./parser");
+const { normalizeTeam, teamsMatch } = require("./parser");
 
 function gradeAsianLine(diff) {
   if (diff > 0.25) return "WIN";
@@ -9,16 +9,12 @@ function gradeAsianLine(diff) {
 }
 
 function resolveTeamMargin(pickTeam, matchResult) {
-  const target = normalizeTeam(pickTeam);
-  const home = normalizeTeam(matchResult.homeTeam);
-  const away = normalizeTeam(matchResult.awayTeam);
+  if (!pickTeam || !matchResult.homeTeam || !matchResult.awayTeam) return null;
 
-  if (!target || !home || !away) return null;
-
-  if (target.toLowerCase() === home.toLowerCase()) {
+  if (teamsMatch(pickTeam, matchResult.homeTeam)) {
     return matchResult.homeGoals - matchResult.awayGoals;
   }
-  if (target.toLowerCase() === away.toLowerCase()) {
+  if (teamsMatch(pickTeam, matchResult.awayTeam)) {
     return matchResult.awayGoals - matchResult.homeGoals;
   }
   return null;
@@ -52,11 +48,7 @@ function gradePick(pick, matchResult) {
         reason: "Chưa có kết quả luân lưu",
       };
     }
-    const winner = normalizeTeam(matchResult.penaltyWinner);
-    const won =
-      winner &&
-      pick.team &&
-      winner.toLowerCase() === pick.team.toLowerCase();
+    const won = teamsMatch(pick.team, matchResult.penaltyWinner);
     return {
       outcome: won ? "WIN" : "LOSS",
       confidence: "EXACT",
