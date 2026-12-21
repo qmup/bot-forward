@@ -17,23 +17,6 @@ function formatStars(stars) {
   return `${String(stars).replace(".", ",")}⭐️`;
 }
 
-function formatPickLabel(pick) {
-  if (pick.teamRaw) return pick.teamRaw;
-  const pair = pick.matchTeams ? pick.matchTeams.join(" - ") : "";
-  if (pick.pickType === "GOALS_UNDER") {
-    const prefix = pick.goalLine != null ? `Tối đa ${pick.goalLine} bàn` : "Ít bàn";
-    return pair ? `${prefix} ${pair}` : prefix;
-  }
-  if (pick.pickType === "GOALS_OVER") {
-    const prefix = pick.goalLine != null ? `Over ${pick.goalLine}` : "Nhiều bàn";
-    return pair ? `${prefix} ${pair}` : prefix;
-  }
-  if (pick.pickType === "DRAW_1X2") {
-    return pair ? `Hoà ${pair}` : "Hoà châu Âu";
-  }
-  return pair || pick.team || "Kèo";
-}
-
 function shortDisplayTeam(name) {
   return String(name || "").replace(/\s+FC$/i, "").trim();
 }
@@ -41,14 +24,11 @@ function shortDisplayTeam(name) {
 function formatGradedMessage(gradedItems) {
   return gradedItems
     .map(({ pick, match, grade }) => {
-      const label = formatPickLabel(pick);
       const stars = formatStars(pick.stars);
       const badge = OUTCOME_BADGE[grade.outcome] || grade.outcome;
-      const score = `${match.homeGoals}-${match.awayGoals}`;
-      const matchScore = pick.teamRaw
-        ? `${shortDisplayTeam(match.homeTeam)} ${score} ${shortDisplayTeam(match.awayTeam)}`
-        : score;
-      return `+ ${label} (${stars}): ${badge} | ${matchScore}`;
+      const home = shortDisplayTeam(match.homeTeam);
+      const away = shortDisplayTeam(match.awayTeam);
+      return `+ ${home} ${match.homeGoals}-${match.awayGoals} ${away} (${stars}): ${badge}`;
     })
     .join("\n");
 }
