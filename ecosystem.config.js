@@ -9,7 +9,7 @@ module.exports = {
       name: "pick-grader",
       script: "bin/grade.js",
       cwd: __dirname,
-      cron_restart: "*/15 18-23,0-5 * * *",
+      cron_restart: "*/15 * * * *",
       autorestart: false,
     },
   ],
