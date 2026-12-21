@@ -1,8 +1,9 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
-const { parseMessage, parseMessages, isKnownTeam } = require("../src/picks/parser");
+const { parseMessage, parseMessages, isKnownTeam, teamsMatch } = require("../src/picks/parser");
 const { gradePick } = require("../src/picks/grader");
+const { findMatchForPick } = require("../src/picks/livescore");
 
 const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
 const OUT_PATH = path.join(__dirname, "..", "tmp", "parsed-picks.json");
@@ -87,6 +88,18 @@ function runGraderUnitTests() {
       result: { homeTeam: "Celta Vigo", awayTeam: "Atlético Madrid", homeGoals: 0, awayGoals: 2 },
       expected: "WIN",
     },
+    {
+      name: "WIN Bilbao (Athletic Bilbao) matches ESPN Athletic Club",
+      pick: { pickType: "WIN", team: "Athletic Bilbao" },
+      result: { homeTeam: "Athletic Club", awayTeam: "Real Betis", homeGoals: 2, awayGoals: 1 },
+      expected: "WIN",
+    },
+    {
+      name: "WIN Inter Milan matches ESPN Internazionale",
+      pick: { pickType: "WIN", team: "Inter Milan" },
+      result: { homeTeam: "Internazionale", awayTeam: "Napoli", homeGoals: 2, awayGoals: 0 },
+      expected: "WIN",
+    },
   ];
 
   for (const tc of cases) {
@@ -99,6 +112,43 @@ function runGraderUnitTests() {
   }
 
   console.log(`✅ Grader unit tests passed: ${cases.length}/${cases.length}`);
+
+  // Test duplicate pick update raising stars (e.g. Bilbao 3⭐️ -> 3,5⭐️)
+  const seq = parseMessages([
+    {
+      id: 950,
+      date: "2026-12-21T17:04:01.000Z",
+      text: "✅Update 0h01: Bilbao có 3 điểm (3⭐️)",
+    },
+    {
+      id: 951,
+      date: "2026-12-21T20:01:17.000Z",
+      text: "✅Update 03h01: Bilbao có 3 điểm (3,5⭐️)",
+    },
+  ]);
+  assert.strictEqual(seq.picks.length, 1);
+  assert.strictEqual(seq.picks[0].team, "Athletic Bilbao");
+  assert.strictEqual(seq.picks[0].initialStars, 3);
+  assert.strictEqual(seq.picks[0].stars, 3.5);
+  assert.strictEqual(seq.picks[0].messageId, 951);
+
+  const matched = findMatchForPick(seq.picks[0], [
+    {
+      source: "espn",
+      id: "espn:401882765",
+      date: "2026-12-21T20:00:00Z",
+      completed: true,
+      homeTeam: "Athletic Club",
+      awayTeam: "Real Betis",
+      homeGoals: 2,
+      awayGoals: 1,
+    },
+  ]);
+  assert(matched && matched.id === "espn:401882765", "Expected Bilbao pick to match Athletic Club");
+  assert(teamsMatch("Athletic Bilbao", "Athletic Club"));
+  assert(teamsMatch("Bayern Munich", "FC Bayern München"));
+  assert(teamsMatch("Bodo/Glimt", "Bodø/Glimt"));
+  console.log("✅ Parser star-update & alias matching tests passed");
 }
 
 function runHistoricalBenchmark() {

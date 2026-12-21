@@ -22,6 +22,18 @@ function normalizeWhitespace(str) {
     .trim();
 }
 
+function stripDiacritics(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, (c) => (c === "đ" ? "d" : "D"))
+    .replace(/[øØ]/g, (c) => (c === "ø" ? "o" : "O"))
+    .replace(/[łŁ]/g, (c) => (c === "ł" ? "l" : "L"))
+    .replace(/æ/gi, "ae")
+    .replace(/œ/gi, "oe")
+    .replace(/ß/g, "ss");
+}
+
 function normalizeTeam(raw) {
   if (!raw) return null;
   const cleaned = normalizeWhitespace(raw)
@@ -29,7 +41,12 @@ function normalizeTeam(raw) {
     .replace(/^trận\s+/i, "");
   if (!cleaned) return null;
   const key = cleaned.toLowerCase();
-  return aliases[key] || cleaned;
+  if (aliases[key]) return aliases[key];
+  const asciiKey = stripDiacritics(key);
+  if (asciiKey.length >= 4 && aliases[asciiKey]) {
+    return aliases[asciiKey];
+  }
+  return cleaned;
 }
 
 function isKnownTeam(raw) {
@@ -344,18 +361,27 @@ function parseMessage(msg) {
 function parseMessages(messages) {
   const picks = [];
   const upgrades = [];
-  const seenKeys = new Set();
+  const seenByKey = new Map();
   let duplicatesRemoved = 0;
 
   for (const msg of messages) {
     const res = parseMessage(msg);
 
     for (const pick of res.picks) {
-      if (seenKeys.has(pick.dedupeKey)) {
+      const existing = seenByKey.get(pick.dedupeKey);
+      if (existing) {
         duplicatesRemoved += 1;
+        if (pick.stars != null && pick.stars !== existing.stars) {
+          if (existing.initialStars == null) {
+            existing.initialStars = existing.stars;
+          }
+          existing.stars = pick.stars;
+          existing.rawLine = pick.rawLine;
+          existing.messageId = pick.messageId;
+        }
         continue;
       }
-      seenKeys.add(pick.dedupeKey);
+      seenByKey.set(pick.dedupeKey, pick);
       picks.push(pick);
     }
 
@@ -382,13 +408,18 @@ function parseMessages(messages) {
 }
 
 function cleanTeamKey(name) {
-  return normalizeTeam(name || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const stripped = stripDiacritics(normalizeTeam(name || ""))
     .toLowerCase()
     .replace(/\b(fc|cf|sc|ac|as|afc|bk|fk|if|sk|ud|cd|rc|sv|vfb|vfl|rb|tsg|ss|ssc|us|sd)\b/g, "")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
+  if (stripped.length >= 4 && aliases[stripped]) {
+    return stripDiacritics(aliases[stripped])
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  }
+  return stripped;
 }
 
 function teamsMatch(pickTeam, apiTeam) {

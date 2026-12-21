@@ -50,6 +50,35 @@ async function saveState({ pending, graded }) {
   writeLocalStore({ pending, graded: trimmedGraded });
 }
 
+function pickSignature(pick) {
+  const subject =
+    pick.team ||
+    (Array.isArray(pick.matchTeams) ? pick.matchTeams.join(" vs ") : "unknown");
+  const lineVal =
+    pick.handicap != null ? pick.handicap : pick.goalLine != null ? pick.goalLine : "";
+  return `${subject.toLowerCase()}|${pick.pickType}|${lineVal}`;
+}
+
+function findMatchingPendingPick(pending, incomingPick) {
+  const byExactKey = pending.find((p) => p.dedupeKey === incomingPick.dedupeKey);
+  if (byExactKey) return byExactKey;
+
+  const incomingSig = pickSignature(incomingPick);
+  const incomingTime = incomingPick.date ? new Date(incomingPick.date).getTime() : null;
+
+  for (let i = pending.length - 1; i >= 0; i -= 1) {
+    const p = pending[i];
+    if (pickSignature(p) !== incomingSig) continue;
+    if (incomingTime != null && p.date) {
+      const pTime = new Date(p.date).getTime();
+      if (Math.abs(incomingTime - pTime) > 24 * 60 * 60 * 1000) continue;
+    }
+    return p;
+  }
+
+  return null;
+}
+
 async function recordParsedEvents({ picks = [], upgrades = [] }) {
   if (!picks.length && !upgrades.length) {
     return { added: 0, upgraded: 0 };
@@ -57,17 +86,39 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
 
   const store = await loadState();
   const gradedSet = new Set(store.graded);
-  const pendingKeys = new Set(store.pending.map((p) => p.dedupeKey));
 
   let added = 0;
   let upgraded = 0;
 
   for (const pick of picks) {
-    if (gradedSet.has(pick.dedupeKey) || pendingKeys.has(pick.dedupeKey)) {
+    if (gradedSet.has(pick.dedupeKey)) {
       continue;
     }
+
+    const existing = findMatchingPendingPick(store.pending, pick);
+    if (existing) {
+      if (pick.stars != null && pick.stars !== existing.stars) {
+        if (existing.initialStars == null) {
+          existing.initialStars = existing.stars;
+        }
+        existing.stars = pick.stars;
+        existing.rawLine = pick.rawLine;
+        existing.messageId = pick.messageId;
+        if (
+          pick.forwardedMessageIds &&
+          Object.keys(pick.forwardedMessageIds).length
+        ) {
+          existing.forwardedMessageIds = {
+            ...existing.forwardedMessageIds,
+            ...pick.forwardedMessageIds,
+          };
+        }
+        upgraded += 1;
+      }
+      continue;
+    }
+
     store.pending.push(pick);
-    pendingKeys.add(pick.dedupeKey);
     added += 1;
   }
 
