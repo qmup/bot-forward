@@ -27,6 +27,7 @@ module.exports = {
   session: process.env.SESSION || "",
   phone: process.env.PHONE,
   footballDataToken: process.env.FOOTBALL_DATA_TOKEN,
+  apiFootballKey: process.env.API_FOOTBALL_KEY,
   SOURCE_GROUP_ID,
   TARGETS,
   TIMEZONE,

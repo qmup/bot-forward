@@ -14,7 +14,7 @@ npm install
 cp .env.example .env
 ```
 
-Điền `API_ID`, `API_HASH` (từ [my.telegram.org](https://my.telegram.org)), `PHONE`, `SESSION`, và `FOOTBALL_DATA_TOKEN` (từ [football-data.org](https://www.football-data.org/)).
+Điền `API_ID`, `API_HASH` (từ [my.telegram.org](https://my.telegram.org)), `PHONE`, `SESSION`, `FOOTBALL_DATA_TOKEN` (từ [football-data.org](https://www.football-data.org/)), và tuỳ chọn `API_FOOTBALL_KEY` (gói Free 100 req/ngày tại [dashboard.api-football.com](https://dashboard.api-football.com/) làm fallback cho J-League, Saudi Pro League, K-League, AFC...).
 
 Lấy session / chọn group nguồn:
 

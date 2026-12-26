@@ -145,9 +145,20 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
   return { added, upgraded };
 }
 
-async function getPendingPicks() {
+async function getPendingPicks(now = new Date()) {
   const store = await loadState();
-  return store.pending;
+  const nowMs = now.getTime();
+  const fresh = store.pending.filter(
+    (p) => !p.date || nowMs - new Date(p.date).getTime() <= STALE_PICK_MS
+  );
+
+  if (fresh.length !== store.pending.length) {
+    const pruned = store.pending.length - fresh.length;
+    console.log(`Pruned ${pruned} stale pending pick(s) older than 48h.`);
+    await saveState({ pending: fresh, graded: store.graded });
+  }
+
+  return fresh;
 }
 
 async function markPicksGraded(gradedKeys, now = new Date()) {

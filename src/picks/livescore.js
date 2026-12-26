@@ -3,6 +3,16 @@ const { teamsMatch } = require("./parser");
 
 const ESPN_HEADER_URL =
   "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=soccer";
+const API_FOOTBALL_URL = "https://v3.football.api-sports.io/fixtures";
+const FALLBACK_MIN_AGE_MS = 90 * 60 * 1000;
+const FALLBACK_LIVE_MIN_AGE_MS = 15 * 60 * 1000;
+const FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function isWomensLeague(label) {
+  return /\b(?:w|women|womens|femenina|feminine|frauen|femminile|reina)\b/i.test(
+    label || ""
+  );
+}
 
 function yyyymmdd(date) {
   return date.toISOString().slice(0, 10).replace(/-/g, "");
@@ -34,7 +44,7 @@ async function fetchEspnMatches(dateStr) {
 
   for (const league of leagues) {
     const leagueTag = `${league.slug || ""} ${league.name || ""}`;
-    if (/\b(?:w|women|womens|femenina|feminine|frauen|femminile|reina)\b/i.test(leagueTag) || /\.w\./i.test(league.slug || "")) {
+    if (isWomensLeague(leagueTag) || /\.w\./i.test(league.slug || "")) {
       continue;
     }
     for (const ev of league.events || []) {
@@ -229,10 +239,131 @@ function findMatchForPick(pick, matches) {
   return candidates[0];
 }
 
+function normalizeApiFootballFixture(item) {
+  const leagueName = item.league?.name || "";
+  if (isWomensLeague(leagueName)) return null;
+
+  const shortStatus = item.fixture?.status?.short || "";
+  const completed = ["FT", "AET", "PEN"].includes(shortStatus);
+  const homeTeam = item.teams?.home?.name || "";
+  const awayTeam = item.teams?.away?.name || "";
+  if (!homeTeam || !awayTeam) return null;
+
+  // Use 90-minute fulltime score when available (important if match went to AET/PEN)
+  const homeGoals = item.score?.fulltime?.home ?? item.goals?.home ?? null;
+  const awayGoals = item.score?.fulltime?.away ?? item.goals?.away ?? null;
+
+  let penaltyWinner = null;
+  if (
+    item.score?.penalty?.home != null &&
+    item.score?.penalty?.away != null
+  ) {
+    if (item.score.penalty.home > item.score.penalty.away) {
+      penaltyWinner = homeTeam;
+    } else if (item.score.penalty.away > item.score.penalty.home) {
+      penaltyWinner = awayTeam;
+    }
+  }
+
+  return {
+    source: "api-football",
+    id: `af:${item.fixture?.id}`,
+    league: leagueName,
+    date: item.fixture?.date || null,
+    completed,
+    statusDetail: shortStatus || item.fixture?.status?.long || "",
+    homeTeam,
+    awayTeam,
+    homeGoals,
+    awayGoals,
+    penaltyWinner,
+    odds: null,
+  };
+}
+
+async function fetchApiFootballMatches(dateStr) {
+  if (!config.apiFootballKey) return [];
+
+  const url = `${API_FOOTBALL_URL}?date=${dateStr}`;
+  const res = await fetch(url, {
+    headers: { "x-apisports-key": config.apiFootballKey },
+  });
+
+  if (!res.ok) {
+    throw new Error(`API-Football ${res.status}`);
+  }
+
+  const data = await res.json();
+  if (data.errors && Object.keys(data.errors).length) {
+    const errMsg = Array.isArray(data.errors)
+      ? data.errors.join("; ")
+      : Object.values(data.errors).join("; ");
+    if (errMsg) {
+      throw new Error(`API-Football error: ${errMsg}`);
+    }
+  }
+
+  const list = Array.isArray(data.response) ? data.response : [];
+  return list.map(normalizeApiFootballFixture).filter(Boolean);
+}
+
+function getFallbackDatesForPicks(unmatchedPicks, now = new Date()) {
+  const nowMs = now.getTime();
+  const dates = new Set();
+
+  for (const pick of unmatchedPicks) {
+    if (!pick.date) continue;
+    const pickDate = new Date(pick.date);
+    const ageMs = nowMs - pickDate.getTime();
+    const minAge = pick.isLive ? FALLBACK_LIVE_MIN_AGE_MS : FALLBACK_MIN_AGE_MS;
+
+    if (ageMs < minAge || ageMs > FALLBACK_MAX_AGE_MS) {
+      continue;
+    }
+
+    dates.add(isoDate(pickDate));
+    // Picks placed near UTC midnight may kick off on the next UTC day
+    if (pickDate.getUTCHours() >= 20) {
+      dates.add(isoDate(new Date(pickDate.getTime() + 24 * 60 * 60 * 1000)));
+    }
+  }
+
+  return [...dates];
+}
+
+async function fetchFallbackMatchesForPicks(unmatchedPicks, now = new Date()) {
+  if (!config.apiFootballKey || !unmatchedPicks.length) return [];
+
+  const dates = getFallbackDatesForPicks(unmatchedPicks, now);
+  if (!dates.length) return [];
+
+  const results = await Promise.all(
+    dates.map((d) =>
+      fetchApiFootballMatches(d).catch((err) => {
+        console.warn(`API-Football ${d} failed:`, err.message);
+        return [];
+      })
+    )
+  );
+
+  const seen = new Set();
+  const merged = [];
+  for (const m of results.flat()) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    merged.push(m);
+  }
+  return merged;
+}
+
 module.exports = {
   teamsMatch,
   fetchEspnMatches,
   fetchFootballDataMatches,
+  fetchApiFootballMatches,
+  normalizeApiFootballFixture,
+  getFallbackDatesForPicks,
+  fetchFallbackMatchesForPicks,
   fetchRecentMatches,
   findMatchForPick,
 };

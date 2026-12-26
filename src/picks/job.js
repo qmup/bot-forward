@@ -1,7 +1,11 @@
 const config = require("../config");
 const { createClient } = require("../telegram");
 const { gradePick } = require("./grader");
-const { fetchRecentMatches, findMatchForPick } = require("./livescore");
+const {
+  fetchRecentMatches,
+  fetchFallbackMatchesForPicks,
+  findMatchForPick,
+} = require("./livescore");
 const { getPendingPicks, markPicksGraded } = require("./store");
 
 const OUTCOME_BADGE = {
@@ -34,7 +38,7 @@ function formatGradedMessage(gradedItems) {
 }
 
 async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = null } = {}) {
-  const pending = picksOverride ?? (await getPendingPicks());
+  const pending = picksOverride ?? (await getPendingPicks(now));
 
   if (!pending.length) {
     console.log("No pending starred picks to grade.");
@@ -46,14 +50,37 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
   console.log(`Fetched ${matches.length} recent match(es) from ESPN + football-data.`);
 
   const gradedItems = [];
+  const unmatchedPicks = [];
 
   for (const pick of pending) {
     const match = findMatchForPick(pick, matches);
-    if (!match || !match.completed) continue;
-    if (match.homeGoals == null || match.awayGoals == null) continue;
+    if (!match) {
+      unmatchedPicks.push(pick);
+      continue;
+    }
+    if (!match.completed || match.homeGoals == null || match.awayGoals == null) {
+      continue;
+    }
 
     const grade = gradePick(pick, match);
     gradedItems.push({ pick, match, grade });
+  }
+
+  if (unmatchedPicks.length) {
+    const fallbackMatches = await fetchFallbackMatchesForPicks(unmatchedPicks, now);
+    if (fallbackMatches.length) {
+      console.log(
+        `Fetched ${fallbackMatches.length} fallback match(es) from API-Football.`
+      );
+      for (const pick of unmatchedPicks) {
+        const match = findMatchForPick(pick, fallbackMatches);
+        if (!match || !match.completed) continue;
+        if (match.homeGoals == null || match.awayGoals == null) continue;
+
+        const grade = gradePick(pick, match);
+        gradedItems.push({ pick, match, grade });
+      }
+    }
   }
 
   if (!gradedItems.length) {

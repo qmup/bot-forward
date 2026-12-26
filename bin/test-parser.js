@@ -3,7 +3,11 @@ const fs = require("fs");
 const path = require("path");
 const { parseMessage, parseMessages, isKnownTeam, teamsMatch } = require("../src/picks/parser");
 const { gradePick } = require("../src/picks/grader");
-const { findMatchForPick } = require("../src/picks/livescore");
+const {
+  findMatchForPick,
+  normalizeApiFootballFixture,
+  getFallbackDatesForPicks,
+} = require("../src/picks/livescore");
 
 const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
 const OUT_PATH = path.join(__dirname, "..", "tmp", "parsed-picks.json");
@@ -158,6 +162,8 @@ function runGraderUnitTests() {
   assert(teamsMatch("HSV", "Hamburg SV"));
   assert(teamsMatch("QPR", "Queens Park Rangers"));
   assert(teamsMatch("AZ", "AZ Alkmaar"));
+  assert(teamsMatch("Yokomaha FC", "Yokohama FC"));
+  assert(teamsMatch("Shimuzu S Pulse", "Shimizu S-Pulse"));
   // Ensure distinct clubs sharing prefixes/cities never false-match
   assert(!teamsMatch("Paris FC", "Paris Saint-Germain"));
   assert(!teamsMatch("Deportivo", "Alavés"));
@@ -165,7 +171,36 @@ function runGraderUnitTests() {
   assert(!teamsMatch("FC Tokyo", "Tokyo Verdy"));
   assert(!teamsMatch("Inter", "Inter Miami"));
   assert(!teamsMatch("Real Sociedad", "Real Sociedad II"));
-  console.log("✅ Parser star-update & alias matching tests passed");
+
+  // Test API-Football fixture normalization & quota-safe fallback date selection
+  const afFixture = normalizeApiFootballFixture({
+    fixture: { id: 12345, date: "2026-12-23T09:00:00+00:00", status: { short: "FT" } },
+    league: { name: "J1 League" },
+    teams: { home: { name: "Yokohama FC" }, away: { name: "Gamba Osaka" } },
+    goals: { home: 1, away: 1 },
+    score: { fulltime: { home: 1, away: 1 }, penalty: { home: null, away: null } },
+  });
+  assert(afFixture && afFixture.completed && afFixture.homeGoals === 1 && afFixture.awayGoals === 1);
+  assert.strictEqual(
+    normalizeApiFootballFixture({
+      fixture: { id: 99, status: { short: "FT" } },
+      league: { name: "WE League Women" },
+      teams: { home: { name: "A" }, away: { name: "B" } },
+      goals: { home: 1, away: 0 },
+    }),
+    null
+  );
+  const refNow = new Date("2026-12-23T12:00:00Z");
+  const fbDates = getFallbackDatesForPicks(
+    [
+      { date: "2026-12-23T11:30:00Z", isLive: false }, // too recent (30m < 90m) -> skip
+      { date: "2026-12-23T11:30:00Z", isLive: true },  // live (30m >= 15m) -> include
+      { date: "2026-12-21T08:00:00Z", isLive: false }, // too old (> 24h) -> skip
+    ],
+    refNow
+  );
+  assert.deepStrictEqual(fbDates, ["2026-12-23"]);
+  console.log("✅ Parser star-update, alias matching & API-Football fallback tests passed");
 }
 
 function runHistoricalBenchmark() {
