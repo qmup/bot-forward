@@ -7,6 +7,7 @@ const {
   findMatchForPick,
   normalizeApiFootballFixture,
   getFallbackDatesForPicks,
+  fetchFallbackMatchesForPicks,
 } = require("../src/picks/livescore");
 
 const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
@@ -104,6 +105,24 @@ function runGraderUnitTests() {
       result: { homeTeam: "Internazionale", awayTeam: "Napoli", homeGoals: 2, awayGoals: 0 },
       expected: "WIN",
     },
+    {
+      name: "GOALS_UNDER Ít bàn with 2 goals uses ESPN odds.overUnder=3.5 -> WIN",
+      pick: { pickType: "GOALS_UNDER", goalLine: null, period: "FT", rawLine: "✅Update 0h23: Ít bàn thắng Hull - Liv (2⭐️)" },
+      result: {
+        homeTeam: "Hull City",
+        awayTeam: "Liverpool",
+        homeGoals: 1,
+        awayGoals: 1,
+        odds: { overUnder: 3.5 },
+      },
+      expected: "WIN",
+    },
+    {
+      name: "GOALS_UNDER Ít bàn with 2 goals and no odds -> NEEDS_LINE",
+      pick: { pickType: "GOALS_UNDER", goalLine: null, period: "FT" },
+      result: { homeTeam: "Hull City", awayTeam: "Liverpool", homeGoals: 1, awayGoals: 1, odds: null },
+      expected: "NEEDS_LINE",
+    },
   ];
 
   for (const tc of cases) {
@@ -200,7 +219,66 @@ function runGraderUnitTests() {
     refNow
   );
   assert.deepStrictEqual(fbDates, ["2026-12-23"]);
+
+  // Test "Ít bàn thắng Hull - Liv (2⭐️)" parses Hull City vs Liverpool (not "thắng Hull")
+  const hullParsed = parseMessage({
+    id: 991,
+    date: "2026-12-26T17:24:20.000Z",
+    text: "✅Update 0h23: Ít bàn thắng Hull - Liv (2⭐️)",
+  });
+  assert.strictEqual(hullParsed.picks.length, 1);
+  assert.strictEqual(hullParsed.picks[0].pickType, "GOALS_UNDER");
+  assert.deepStrictEqual(hullParsed.picks[0].matchTeams, ["Hull City", "Liverpool"]);
+
   console.log("✅ Parser star-update, alias matching & API-Football fallback tests passed");
+}
+
+async function runFallbackCacheTests() {
+  let memCache = {};
+  let calls = 0;
+  const cacheStore = {
+    load: async () => ({ ...memCache }),
+    save: async (c) => {
+      memCache = { ...c };
+    },
+  };
+  const fakeFetcher = async () => {
+    calls += 1;
+    return [
+      {
+        source: "api-football",
+        id: "af:1",
+        date: "2026-12-26T10:00:00Z",
+        completed: false,
+        homeTeam: "Gamba Osaka",
+        awayTeam: "Cerezo Osaka",
+        homeGoals: 0,
+        awayGoals: 0,
+      },
+    ];
+  };
+
+  // 1) Unmatched pick: 1st call hits API, 2nd call 30m later uses 3h cache (0 new calls)
+  const unmatched = [{ date: "2026-12-26T08:00:00Z", team: "Unknown Club XYZ", isLive: false }];
+  await fetchFallbackMatchesForPicks(unmatched, new Date("2026-12-26T10:00:00Z"), {
+    fetcher: fakeFetcher,
+    cacheStore,
+  });
+  assert.strictEqual(calls, 1);
+  await fetchFallbackMatchesForPicks(unmatched, new Date("2026-12-26T10:30:00Z"), {
+    fetcher: fakeFetcher,
+    cacheStore,
+  });
+  assert.strictEqual(calls, 1, "Expected 3h cache hit for unmatched pick");
+
+  // 2) Pick matching an in-progress fixture refreshes after 15m
+  const inProgressPick = [{ date: "2026-12-26T08:00:00Z", team: "Gamba Osaka", isLive: false }];
+  await fetchFallbackMatchesForPicks(inProgressPick, new Date("2026-12-26T10:16:00Z"), {
+    fetcher: fakeFetcher,
+    cacheStore,
+  });
+  assert.strictEqual(calls, 2, "Expected 15m refresh when matched fixture is in progress");
+  console.log("✅ API-Football two-tier cache tests passed");
 }
 
 function runHistoricalBenchmark() {
@@ -291,5 +369,8 @@ function runHistoricalBenchmark() {
   console.log(`\nSaved standardized picks to: ${OUT_PATH}`);
 }
 
-runGraderUnitTests();
-runHistoricalBenchmark();
+(async () => {
+  runGraderUnitTests();
+  await runFallbackCacheTests();
+  runHistoricalBenchmark();
+})();

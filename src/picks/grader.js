@@ -57,18 +57,57 @@ function gradePick(pick, matchResult) {
   }
 
   if (pick.pickType === "GOALS_OVER") {
+    const goalsToCheck =
+      pick.period === "ET" && matchResult.extraTimeGoals != null
+        ? matchResult.extraTimeGoals
+        : totalGoals;
+
     if (pick.goalLine == null) {
+      const marketLine =
+        pick.period !== "ET" ? matchResult.odds?.overUnder : null;
+      if (marketLine != null && Number.isFinite(marketLine)) {
+        const outcome = gradeAsianLine(goalsToCheck - marketLine);
+        return {
+          outcome,
+          confidence: "APPROX",
+          reason: `Tổng ${goalsToCheck} bàn vs mốc Tài/Xỉu ${marketLine} (Nhiều bàn)`,
+        };
+      }
+      if (goalsToCheck <= 1) {
+        return {
+          outcome: "LOSS",
+          confidence: "EXACT",
+          reason: `Tổng ${goalsToCheck} bàn (Nhiều bàn)`,
+        };
+      }
+      if (goalsToCheck >= 3) {
+        return {
+          outcome: "WIN",
+          confidence: "APPROX",
+          reason: `Tổng ${goalsToCheck} bàn (Nhiều bàn)`,
+        };
+      }
       return {
         outcome: "NEEDS_LINE",
         confidence: "APPROX",
-        reason: "Không rõ mốc bàn thắng",
+        reason: "Tổng 2 bàn — cần đối chiếu mốc Tài/Xỉu (2 / 2.25 / 2.5)",
       };
     }
-    const outcome = gradeAsianLine(totalGoals - pick.goalLine);
+
+    if (/(?:tối\s+thiểu|ít\s+nhất)/i.test(pick.rawLine || "")) {
+      const won = goalsToCheck >= pick.goalLine;
+      return {
+        outcome: won ? "WIN" : "LOSS",
+        confidence: "EXACT",
+        reason: `Tổng ${goalsToCheck} bàn vs tối thiểu ${pick.goalLine}`,
+      };
+    }
+
+    const outcome = gradeAsianLine(goalsToCheck - pick.goalLine);
     return {
       outcome,
       confidence: "EXACT",
-      reason: `Tổng ${totalGoals} bàn vs Over ${pick.goalLine}`,
+      reason: `Tổng ${goalsToCheck} bàn vs Over ${pick.goalLine}`,
     };
   }
 
@@ -84,6 +123,16 @@ function gradePick(pick, matchResult) {
           outcome: "WIN",
           confidence: "EXACT",
           reason: `Tổng ${goalsToCheck} bàn (Ít bàn)`,
+        };
+      }
+      const marketLine =
+        pick.period !== "ET" ? matchResult.odds?.overUnder : null;
+      if (marketLine != null && Number.isFinite(marketLine)) {
+        const outcome = gradeAsianLine(marketLine - goalsToCheck);
+        return {
+          outcome,
+          confidence: "APPROX",
+          reason: `Tổng ${goalsToCheck} bàn vs mốc Tài/Xỉu ${marketLine} (Ít bàn)`,
         };
       }
       if (goalsToCheck >= 3) {

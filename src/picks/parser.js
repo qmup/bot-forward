@@ -137,7 +137,7 @@ function parseMatchHeader(line) {
 }
 
 function extractInlineMatchTeams(text) {
-  const cleaned = normalizeWhitespace(text).replace(/^trận\s+/i, "");
+  const cleaned = normalizeWhitespace(text).replace(/^(?:trận|cặp)\s+/i, "");
   const m = cleaned.match(/^(.+?)\s+[-–—]\s+(.+)$/);
   if (!m) return null;
   const home = normalizeTeam(m[1]);
@@ -212,18 +212,23 @@ function parsePickLine(line, msg, headerInfo) {
   let maxLossMargin = null;
   let inlineMatchTeams = null;
 
-  // 1. Goals Over/Under: Over/Under X, Tối đa N bàn, Nhiều nhất N bàn, Ít bàn
+  // 1. Goals Over/Under: Over/Under/Tài/Xỉu X, Tối đa/Tối thiểu N bàn (thắng), Ít/Nhiều bàn (thắng)
   const ouEnMatch = cleanedBefore.match(
-    /^\b(over|under)\b\s+(\d+(?:[.,]\d+|\s+\d+\/\d+|\/\d+)?)(?:\s+hiệp\s+phụ)?(?:\s+(.+))?$/i
+    /^(over|under|tài|xỉu)(?=\s)\s*(\d+(?:[.,]\d+|\s+\d+\/\d+|\/\d+)?)(?:\s+hiệp\s+phụ)?(?:\s+(.+))?$/iu
   );
   const ouViMaxMatch = cleanedBefore.match(
     /^(?:tối\s+đa|nhiều\s+nhất)\s+(\d+(?:[.,]\d+)?)\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i
   );
-  const ouViFewMatch = cleanedBefore.match(/^ít\s+bàn(?:\s+(.+))?$/i);
+  const ouViMinMatch = cleanedBefore.match(
+    /^(?:tối\s+thiểu|ít\s+nhất)\s+(\d+(?:[.,]\d+)?)\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i
+  );
+  const ouViFewMatch = cleanedBefore.match(/^ít\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i);
+  const ouViManyMatch = cleanedBefore.match(/^nhiều\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i);
   const draw1x2Match = cleanedBefore.match(/^hoà\s+châu\s+âu(?:\s+(.+))?$/i);
 
   if (ouEnMatch) {
-    pickType = ouEnMatch[1].toLowerCase() === "over" ? "GOALS_OVER" : "GOALS_UNDER";
+    const kw = ouEnMatch[1].toLowerCase();
+    pickType = kw === "over" || kw === "tài" ? "GOALS_OVER" : "GOALS_UNDER";
     goalLine = parseFractionNumber(ouEnMatch[2]);
     const matchPart = ouEnMatch[3] || afterRatingRaw;
     inlineMatchTeams = extractInlineMatchTeams(matchPart);
@@ -232,10 +237,20 @@ function parsePickLine(line, msg, headerInfo) {
     goalLine = parseNumber(ouViMaxMatch[1]);
     const matchPart = ouViMaxMatch[2] || afterRatingRaw;
     inlineMatchTeams = extractInlineMatchTeams(matchPart);
+  } else if (ouViMinMatch) {
+    pickType = "GOALS_OVER";
+    goalLine = parseNumber(ouViMinMatch[1]);
+    const matchPart = ouViMinMatch[2] || afterRatingRaw;
+    inlineMatchTeams = extractInlineMatchTeams(matchPart);
   } else if (ouViFewMatch) {
     pickType = "GOALS_UNDER";
     goalLine = null;
     const matchPart = ouViFewMatch[1] || afterRatingRaw;
+    inlineMatchTeams = extractInlineMatchTeams(matchPart);
+  } else if (ouViManyMatch) {
+    pickType = "GOALS_OVER";
+    goalLine = null;
+    const matchPart = ouViManyMatch[1] || afterRatingRaw;
     inlineMatchTeams = extractInlineMatchTeams(matchPart);
   } else if (draw1x2Match) {
     pickType = "DRAW_1X2";

@@ -69,9 +69,6 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
   if (unmatchedPicks.length) {
     const fallbackMatches = await fetchFallbackMatchesForPicks(unmatchedPicks, now);
     if (fallbackMatches.length) {
-      console.log(
-        `Fetched ${fallbackMatches.length} fallback match(es) from API-Football.`
-      );
       for (const pick of unmatchedPicks) {
         const match = findMatchForPick(pick, fallbackMatches);
         if (!match || !match.completed) continue;

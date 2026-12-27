@@ -1,4 +1,7 @@
+const fs = require("fs");
+const path = require("path");
 const config = require("../config");
+const state = require("../state");
 const { teamsMatch } = require("./parser");
 
 const ESPN_HEADER_URL =
@@ -7,6 +10,17 @@ const API_FOOTBALL_URL = "https://v3.football.api-sports.io/fixtures";
 const FALLBACK_MIN_AGE_MS = 90 * 60 * 1000;
 const FALLBACK_LIVE_MIN_AGE_MS = 15 * 60 * 1000;
 const FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const AF_CACHE_KEY = "picks:af-cache";
+const AF_LOCAL_CACHE_PATH = path.join(
+  __dirname,
+  "..",
+  "..",
+  "tmp",
+  "api-football-cache.json"
+);
+const AF_IN_PROGRESS_TTL_MS = 15 * 60 * 1000;
+const AF_UNMATCHED_TTL_MS = 3 * 60 * 60 * 1000;
+const AF_CACHE_RETENTION_MS = 48 * 60 * 60 * 1000;
 
 function isWomensLeague(label) {
   return /\b(?:w|women|womens|femenina|feminine|frauen|femminile|reina)\b/i.test(
@@ -331,28 +345,133 @@ function getFallbackDatesForPicks(unmatchedPicks, now = new Date()) {
   return [...dates];
 }
 
-async function fetchFallbackMatchesForPicks(unmatchedPicks, now = new Date()) {
-  if (!config.apiFootballKey || !unmatchedPicks.length) return [];
+async function loadApiFootballCache() {
+  if (state.hasRedis()) {
+    const data = await state.getJson(AF_CACHE_KEY, {});
+    return data && typeof data === "object" ? data : {};
+  }
+  try {
+    if (fs.existsSync(AF_LOCAL_CACHE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(AF_LOCAL_CACHE_PATH, "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : {};
+    }
+  } catch (err) {
+    console.warn("Failed to read API-Football cache:", err.message);
+  }
+  return {};
+}
+
+async function saveApiFootballCache(cache, nowMs = Date.now()) {
+  const pruned = {};
+  const entries = Object.entries(cache)
+    .filter(
+      ([, v]) =>
+        v &&
+        typeof v.fetchedAt === "number" &&
+        nowMs - v.fetchedAt <= AF_CACHE_RETENTION_MS
+    )
+    .sort((a, b) => b[1].fetchedAt - a[1].fetchedAt)
+    .slice(0, 3);
+
+  for (const [k, v] of entries) {
+    pruned[k] = v;
+  }
+
+  if (state.hasRedis()) {
+    await state.setJson(AF_CACHE_KEY, pruned);
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(AF_LOCAL_CACHE_PATH), { recursive: true });
+    fs.writeFileSync(AF_LOCAL_CACHE_PATH, JSON.stringify(pruned), "utf8");
+  } catch (err) {
+    console.warn("Failed to write API-Football cache:", err.message);
+  }
+}
+
+function isCacheFreshForPicks(entry, unmatchedPicks, nowMs) {
+  if (!entry || typeof entry.fetchedAt !== "number" || !Array.isArray(entry.matches)) {
+    return false;
+  }
+  const ageMs = nowMs - entry.fetchedAt;
+  if (ageMs < 0) return false;
+
+  // If any unmatched pick maps to an in-progress fixture in this date's cache,
+  // refresh every 15m so full-time is picked up promptly; otherwise reuse for 3h.
+  const hasInProgressMatch = unmatchedPicks.some((pick) => {
+    const m = findMatchForPick(pick, entry.matches);
+    return Boolean(m && !m.completed);
+  });
+
+  const ttlMs = hasInProgressMatch ? AF_IN_PROGRESS_TTL_MS : AF_UNMATCHED_TTL_MS;
+  return ageMs < ttlMs;
+}
+
+async function fetchFallbackMatchesForPicks(
+  unmatchedPicks,
+  now = new Date(),
+  { fetcher = fetchApiFootballMatches, cacheStore = null } = {}
+) {
+  if (!config.apiFootballKey && fetcher === fetchApiFootballMatches) return [];
+  if (!unmatchedPicks.length) return [];
 
   const dates = getFallbackDatesForPicks(unmatchedPicks, now);
   if (!dates.length) return [];
 
-  const results = await Promise.all(
-    dates.map((d) =>
-      fetchApiFootballMatches(d).catch((err) => {
-        console.warn(`API-Football ${d} failed:`, err.message);
-        return [];
-      })
-    )
-  );
+  const nowMs = now.getTime();
+  const cache = cacheStore
+    ? await cacheStore.load()
+    : await loadApiFootballCache();
+  let cacheDirty = false;
+  let apiCalls = 0;
+  let cacheHits = 0;
+
+  const perDateLists = [];
+
+  for (const d of dates) {
+    const cached = cache[d];
+    if (isCacheFreshForPicks(cached, unmatchedPicks, nowMs)) {
+      cacheHits += 1;
+      perDateLists.push(cached.matches);
+      continue;
+    }
+
+    try {
+      apiCalls += 1;
+      const freshMatches = await fetcher(d);
+      cache[d] = { fetchedAt: nowMs, matches: freshMatches };
+      cacheDirty = true;
+      perDateLists.push(freshMatches);
+    } catch (err) {
+      console.warn(`API-Football ${d} failed:`, err.message);
+      if (cached && Array.isArray(cached.matches)) {
+        perDateLists.push(cached.matches);
+      }
+    }
+  }
+
+  if (cacheDirty) {
+    if (cacheStore) {
+      await cacheStore.save(cache, nowMs);
+    } else {
+      await saveApiFootballCache(cache, nowMs);
+    }
+  }
 
   const seen = new Set();
   const merged = [];
-  for (const m of results.flat()) {
+  for (const m of perDateLists.flat()) {
     if (seen.has(m.id)) continue;
     seen.add(m.id);
     merged.push(m);
   }
+
+  if (merged.length || apiCalls > 0) {
+    console.log(
+      `API-Football fallback: ${merged.length} match(es) (${apiCalls} API req, ${cacheHits} cached).`
+    );
+  }
+
   return merged;
 }
 
@@ -363,6 +482,7 @@ module.exports = {
   fetchApiFootballMatches,
   normalizeApiFootballFixture,
   getFallbackDatesForPicks,
+  isCacheFreshForPicks,
   fetchFallbackMatchesForPicks,
   fetchRecentMatches,
   findMatchForPick,
