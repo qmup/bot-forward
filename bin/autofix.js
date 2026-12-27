@@ -86,28 +86,26 @@ async function sendPersonalNotification(messageText, { dryRun = false } = {}) {
 
 const GRADED_LINE_RE =
   /^\+\s+(.+?)\s+(\d+)-(\d+)\s+(.+?)\s+\(\s*[0-9]+(?:[.,][0-9]+)?\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?\s*\)\s*:/gmu;
-const HANDLED_MSG_REF_RE = /\[ref:msg#(\d+)\]/g;
-const HANDLED_PICK_REF_RE = /\[ref:pick#([^\]]+)\]/g;
+const UNRESOLVABLE_KEO_RE =
+  /ℹ️ Kèo gắn ⭐️ quá 4h chưa có kết quả[\s\S]*?• Kèo:\s*(.+)/gu;
 
 function extractTelegramGradingHistory(targetMsgsByTarget) {
   const gradedReplyTargets = new Set();
   const gradedMatches = [];
-  const handledMsgIds = new Set();
-  const handledPickKeys = new Set();
+  const handledRawLines = new Set();
 
   for (const [targetKey, msgs] of Object.entries(targetMsgsByTarget)) {
     for (const m of msgs || []) {
       const text = getText(m);
       if (!text) continue;
 
-      let refM;
-      HANDLED_MSG_REF_RE.lastIndex = 0;
-      while ((refM = HANDLED_MSG_REF_RE.exec(text)) !== null) {
-        handledMsgIds.add(Number(refM[1]));
-      }
-      HANDLED_PICK_REF_RE.lastIndex = 0;
-      while ((refM = HANDLED_PICK_REF_RE.exec(text)) !== null) {
-        handledPickKeys.add(refM[1]);
+      let um;
+      UNRESOLVABLE_KEO_RE.lastIndex = 0;
+      while ((um = UNRESOLVABLE_KEO_RE.exec(text)) !== null) {
+        for (const part of um[1].split(";")) {
+          const trimmedPart = part.trim();
+          if (trimmedPart) handledRawLines.add(trimmedPart);
+        }
       }
 
       let gm;
@@ -132,8 +130,7 @@ function extractTelegramGradingHistory(targetMsgsByTarget) {
   return {
     gradedReplyTargets,
     gradedMatches,
-    handledMsgIds,
-    handledPickKeys,
+    handledRawLines,
   };
 }
 
@@ -258,10 +255,13 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
         text,
       });
 
+      const remainingUnparsedLines = parsed.unparsedLines.filter(
+        (l) => !history.handledRawLines.has(l.trim())
+      );
+
       if (
-        parsed.unparsedLines.length > 0 &&
+        remainingUnparsedLines.length > 0 &&
         !alreadyRepliedInTg &&
-        !history.handledMsgIds.has(msg.id) &&
         !existingUnparsedIds.has(msg.id) &&
         !ledger[`unparsed:${msg.id}`]
       ) {
@@ -270,7 +270,7 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
             id: msg.id,
             date: dateIso,
             text,
-            unparsedLines: parsed.unparsedLines,
+            unparsedLines: remainingUnparsedLines,
             forwardedMessageIds,
           },
           now
@@ -283,7 +283,7 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
         (p) =>
           !gradedSet.has(p.dedupeKey) &&
           !pendingKeys.has(p.dedupeKey) &&
-          !history.handledPickKeys.has(p.dedupeKey) &&
+          !(p.rawLine && history.handledRawLines.has(p.rawLine.trim())) &&
           !isPickAlreadyGradedInTelegram(p, forwardedMessageIds, history, teamsMatch)
       );
       if (missingPicks.length > 0) {
@@ -711,16 +711,12 @@ async function handleUnresolvedOutcome(context, summary, geminiOutcome, now, { d
     const reasonText =
       summary?.summaryVi ||
       `Không tìm được dữ liệu trận đấu sau ${MAX_AUTOFIX_ATTEMPTS} lần tự kiểm tra (có thể trận bị hoãn/huỷ hoặc giải đấu không nằm trên API livescore).`;
-    const refTags = formatIssueRefTags(exhausted);
     await sendPersonalNotification(
       [
         "ℹ️ Kèo gắn ⭐️ quá 4h chưa có kết quả (không phải lỗi sửa code tự động):",
         `• Kèo: ${describeIssuesShort(exhausted)}`,
         `• Chi tiết: ${reasonText}`,
-        refTags ? `• Mã theo dõi: ${refTags}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
+      ].join("\n"),
       { dryRun }
     );
   }
@@ -841,16 +837,13 @@ async function runFinalize({ now = new Date(), dryRun = false } = {}) {
       ? `Đã chấm & gửi bù:\n${gradeRes.formattedText}`
       : "Đã khớp kèo vào hàng đợi, bot sẽ tự gửi kết quả ngay khi trận đấu kết thúc.";
 
-  const refTags = formatIssueRefTags(context.issues || []);
   const notifyLines = [
-    `🛠 Đã tự động fix & deploy bản mới (${shortSha})!`,
+    "🛠 Đã tự động fix & deploy bản mới!",
     `• Kèo kẹt: ${describeIssuesShort(context.issues || [])}`,
     `• Đã sửa: ${summaryLine}`,
     `• File: ${changedFiles.join(", ")}`,
     `• ${retroStatus}`,
-    `• Commit: ${commitUrl}`,
-    refTags ? `• Mã theo dõi: ${refTags}` : "",
-  ].filter(Boolean);
+  ];
 
   await sendPersonalNotification(notifyLines.join("\n"), { dryRun });
   writeGithubOutput("deployed", dryRun ? "false" : "true");
