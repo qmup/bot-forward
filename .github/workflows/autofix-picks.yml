@@ -36,6 +36,27 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Pull latest picks-store.json from AWS server (if configured)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            exit 0
+          fi
+          mkdir -p ~/.ssh tmp
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps
+          chmod 600 ~/.ssh/id_vps
+          PORT_VAL="${VPS_PORT:-22}"
+          APP_DIR="${VPS_APP_DIR:-/home/ubuntu/bot-forward}"
+          ssh-keyscan -p "$PORT_VAL" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          scp -i ~/.ssh/id_vps -P "$PORT_VAL" "${VPS_USER}@${VPS_HOST}:${APP_DIR}/tmp/picks-store.json" tmp/picks-store.json 2>/dev/null || true
+          rm -f ~/.ssh/id_vps
+
       - name: Diagnose overdue starred picks (>= 4h)
         id: prepare
         env:
@@ -86,17 +107,18 @@ jobs:
           GEMINI_STEP_OUTCOME: ${{ steps.gemini.outcome }}
         run: node bin/autofix.js finalize
 
-      - name: Deploy new fix to PM2 VPS via SSH (when VPS_HOST is configured)
-        if: steps.finalize.outputs.deployed == 'true'
+      - name: Deploy new fix & sync store to AWS Lightsail systemd service
+        if: always() && steps.prepare.outputs.needs_fix == 'true'
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+          DEPLOYED: ${{ steps.finalize.outputs.deployed }}
         run: |
           if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
-            echo "VPS SSH secrets not configured; relying on Git push / Vercel deploy."
+            echo "AWS/SSH secrets not configured; relying on Git push."
             exit 0
           fi
           mkdir -p ~/.ssh
@@ -104,8 +126,15 @@ jobs:
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps
           chmod 600 ~/.ssh/id_vps
           PORT_VAL="${VPS_PORT:-22}"
+          APP_DIR="${VPS_APP_DIR:-/home/ubuntu/bot-forward}"
           ssh-keyscan -p "$PORT_VAL" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          APP_DIR="${VPS_APP_DIR:-~/bot-forward}"
-          ssh -i ~/.ssh/id_vps -p "$PORT_VAL" "${VPS_USER}@${VPS_HOST}" \
-            "cd ${APP_DIR} && git pull --ff-only origin main && npm install --omit=dev && (pm2 reload ecosystem.config.js || pm2 restart all)"
+          if [ "$DEPLOYED" = "true" ]; then
+            ssh -i ~/.ssh/id_vps -p "$PORT_VAL" "${VPS_USER}@${VPS_HOST}" \
+              "cd ${APP_DIR} && git pull --ff-only origin main && npm install --omit=dev && (sudo systemctl restart bot-forward.service || pm2 reload ecosystem.config.js)"
+          fi
+          if [ -f tmp/picks-store.json ]; then
+            scp -i ~/.ssh/id_vps -P "$PORT_VAL" tmp/picks-store.json "${VPS_USER}@${VPS_HOST}:/tmp/autofix-incoming-store.json"
+            ssh -i ~/.ssh/id_vps -p "$PORT_VAL" "${VPS_USER}@${VPS_HOST}" \
+              "cd ${APP_DIR} && node bin/autofix.js merge-store /tmp/autofix-incoming-store.json && rm -f /tmp/autofix-incoming-store.json"
+          fi
           rm -f ~/.ssh/id_vps

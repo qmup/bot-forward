@@ -864,6 +864,99 @@ async function runFinalize({ now = new Date(), dryRun = false } = {}) {
   };
 }
 
+function mergeStoreFiles(incomingPath) {
+  if (!incomingPath || !fs.existsSync(incomingPath)) {
+    console.log("No incoming store file to merge.");
+    return;
+  }
+
+  const localPath = path.join(TMP_DIR, "picks-store.json");
+  const readJsonSafe = (p) => {
+    try {
+      if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, "utf8"));
+    } catch (err) {
+      console.warn(`Failed reading ${p}:`, err.message);
+    }
+    return {};
+  };
+
+  const local = readJsonSafe(localPath);
+  const incoming = readJsonSafe(incomingPath);
+
+  const mergedGraded = [
+    ...new Set([
+      ...(Array.isArray(local.graded) ? local.graded : []),
+      ...(Array.isArray(incoming.graded) ? incoming.graded : []),
+    ]),
+  ].slice(-500);
+  const gradedSet = new Set(mergedGraded);
+
+  const localPending = Array.isArray(local.pending) ? local.pending : [];
+  const incomingPending = Array.isArray(incoming.pending) ? incoming.pending : [];
+  const pendingByKey = new Map();
+  for (const p of [...incomingPending, ...localPending]) {
+    if (!p || !p.dedupeKey || gradedSet.has(p.dedupeKey)) continue;
+    pendingByKey.set(p.dedupeKey, p);
+  }
+
+  const incomingUnparsedIds = new Set(
+    (Array.isArray(incoming.unparsed) ? incoming.unparsed : []).map((u) => u?.id)
+  );
+  const incomingAutofix =
+    incoming.autofix && typeof incoming.autofix === "object" ? incoming.autofix : {};
+  const localAutofix =
+    local.autofix && typeof local.autofix === "object" ? local.autofix : {};
+
+  const mergedAutofix = { ...localAutofix };
+  for (const [k, v] of Object.entries(incomingAutofix)) {
+    if (!v || typeof v !== "object") continue;
+    const prev = mergedAutofix[k];
+    if (
+      !prev ||
+      k.startsWith("_") ||
+      (v.attempts || 0) >= (prev.attempts || 0) ||
+      v.status === "fixed" ||
+      v.status === "unresolvable"
+    ) {
+      mergedAutofix[k] = v;
+    }
+  }
+
+  // Keep local unparsed messages unless incoming fixed/promoted them
+  const localUnparsed = Array.isArray(local.unparsed) ? local.unparsed : [];
+  const mergedUnparsed = localUnparsed.filter((u) => {
+    if (!u || u.id == null) return false;
+    const af = mergedAutofix[`unparsed:${u.id}`];
+    if (af && (af.status === "fixed" || af.status === "unresolvable")) {
+      return false;
+    }
+    // If message existed before incoming snapshot and was promoted out of incoming.unparsed, drop it
+    if (af && !incomingUnparsedIds.has(u.id)) {
+      return false;
+    }
+    return true;
+  });
+
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  fs.writeFileSync(
+    localPath,
+    JSON.stringify(
+      {
+        pending: [...pendingByKey.values()],
+        graded: mergedGraded,
+        unparsed: mergedUnparsed,
+        autofix: mergedAutofix,
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  console.log(
+    `Merged remote picks-store.json: pending=${pendingByKey.size}, graded=${mergedGraded.length}, unparsed=${mergedUnparsed.length}`
+  );
+}
+
 async function main() {
   const mode = process.argv[2] || "prepare";
   const dryRun = process.argv.includes("--dry-run");
@@ -880,7 +973,12 @@ async function main() {
     return;
   }
 
-  throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare" or "finalize")`);
+  if (mode === "merge-store") {
+    mergeStoreFiles(process.argv[3]);
+    return;
+  }
+
+  throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare", "finalize", or "merge-store")`);
 }
 
 if (require.main === module) {
