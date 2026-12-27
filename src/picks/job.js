@@ -6,7 +6,12 @@ const {
   fetchFallbackMatchesForPicks,
   findMatchForPick,
 } = require("./livescore");
-const { getPendingPicks, markPicksGraded } = require("./store");
+const {
+  getPendingPicks,
+  markPicksGraded,
+  promoteNewlyParsedMessages,
+} = require("./store");
+const { checkAndDispatchOverdueAutofix } = require("./autofix");
 
 const OUTCOME_BADGE = {
   WIN: "✅",
@@ -37,20 +42,39 @@ function formatGradedMessage(gradedItems) {
     .join("\n");
 }
 
-async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = null } = {}) {
+async function runGradeJob({
+  now = new Date(),
+  dryRun = false,
+  picksOverride = null,
+  skipAutofixTrigger = false,
+} = {}) {
+  if (!picksOverride && !dryRun) {
+    await promoteNewlyParsedMessages(now);
+  }
+
   const pending = picksOverride ?? (await getPendingPicks(now));
 
   if (!pending.length) {
     console.log("No pending starred picks to grade.");
-    return { pending: 0, graded: 0, sent: false };
+    let autofix = null;
+    if (!dryRun && !picksOverride && !skipAutofixTrigger) {
+      autofix = await checkAndDispatchOverdueAutofix({
+        remainingPending: [],
+        allMatches: [],
+        now,
+      });
+    }
+    return { pending: 0, graded: 0, sent: false, autofix };
   }
 
   console.log(`Checking ${pending.length} pending pick(s)...`);
-  const matches = await fetchRecentMatches(now);
+  const extraDates = pending.map((p) => p.date).filter(Boolean);
+  const matches = await fetchRecentMatches(now, extraDates);
   console.log(`Fetched ${matches.length} recent match(es) from ESPN + football-data.`);
 
   const gradedItems = [];
   const unmatchedPicks = [];
+  let fallbackMatches = [];
 
   for (const pick of pending) {
     const match = findMatchForPick(pick, matches);
@@ -67,7 +91,7 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
   }
 
   if (unmatchedPicks.length) {
-    const fallbackMatches = await fetchFallbackMatchesForPicks(unmatchedPicks, now);
+    fallbackMatches = await fetchFallbackMatchesForPicks(unmatchedPicks, now);
     if (fallbackMatches.length) {
       for (const pick of unmatchedPicks) {
         const match = findMatchForPick(pick, fallbackMatches);
@@ -80,9 +104,19 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
     }
   }
 
+  const allMatches = [...matches, ...fallbackMatches];
+
   if (!gradedItems.length) {
     console.log("No pending picks have finished yet.");
-    return { pending: pending.length, graded: 0, sent: false };
+    let autofix = null;
+    if (!dryRun && !picksOverride && !skipAutofixTrigger) {
+      autofix = await checkAndDispatchOverdueAutofix({
+        remainingPending: pending,
+        allMatches,
+        now,
+      });
+    }
+    return { pending: pending.length, graded: 0, sent: false, autofix };
   }
 
   const text = formatGradedMessage(gradedItems);
@@ -143,10 +177,23 @@ async function runGradeJob({ now = new Date(), dryRun = false, picksOverride = n
     }
   }
 
+  let autofix = null;
+  if (!dryRun && !picksOverride && !skipAutofixTrigger) {
+    const gradedKeySet = new Set(gradedItems.map((i) => i.pick.dedupeKey));
+    const remainingPending = pending.filter((p) => !gradedKeySet.has(p.dedupeKey));
+    autofix = await checkAndDispatchOverdueAutofix({
+      remainingPending,
+      allMatches,
+      now,
+    });
+  }
+
   return {
     pending: pending.length,
     graded: gradedItems.length,
     sent: !dryRun,
+    formattedText: text,
+    autofix,
     items: gradedItems.map((i) => ({
       pick: i.pick.rawLine,
       match: `${i.match.homeTeam} ${i.match.homeGoals}-${i.match.awayGoals} ${i.match.awayTeam}`,

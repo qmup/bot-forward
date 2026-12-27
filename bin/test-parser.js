@@ -1,7 +1,13 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
-const { parseMessage, parseMessages, isKnownTeam, teamsMatch } = require("../src/picks/parser");
+const {
+  parseMessage,
+  parseMessages,
+  isKnownTeam,
+  teamsMatch,
+  findUnparsedStarredLines,
+} = require("../src/picks/parser");
 const { gradePick } = require("../src/picks/grader");
 const {
   findMatchForPick,
@@ -9,6 +15,8 @@ const {
   getFallbackDatesForPicks,
   fetchFallbackMatchesForPicks,
 } = require("../src/picks/livescore");
+const { findOverdueIssues } = require("../src/picks/autofix");
+const { canAttemptAutofix } = require("../src/picks/store");
 
 const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
 const OUT_PATH = path.join(__dirname, "..", "tmp", "parsed-picks.json");
@@ -281,6 +289,112 @@ async function runFallbackCacheTests() {
   console.log("✅ API-Football two-tier cache tests passed");
 }
 
+function runAutofixDetectionTests() {
+  // 1) Detect unparsed starred lines while ignoring recap lines and long commentary
+  const unparsedCheck = findUnparsedStarredLines({
+    id: 2001,
+    date: "2026-12-27T01:00:00.000Z",
+    text: [
+      "+ Hull City 1-1 Liverpool (2⭐️): ✅",
+      "✅Update 08h00: Kèo đặc biệt chưa từng có XYZ (2,5⭐️)",
+      "✅Update 08h05: Arsenal -0.5 (2⭐️)",
+    ].join("\n"),
+  });
+  assert.strictEqual(unparsedCheck.picks.length, 1);
+  assert.strictEqual(unparsedCheck.unparsedLines.length, 1);
+  assert.strictEqual(
+    unparsedCheck.unparsedLines[0],
+    "✅Update 08h00: Kèo đặc biệt chưa từng có XYZ (2,5⭐️)"
+  );
+
+  // 2) 4-hour overdue threshold & upcoming fixture exemption
+  const now = new Date("2026-12-27T12:00:00.000Z");
+  const overdueUnparsed = [
+    {
+      id: 3001,
+      date: "2026-12-27T07:30:00.000Z", // 4.5h old -> overdue
+      text: "Mẫu câu mới ABC (2⭐️)",
+      unparsedLines: ["Mẫu câu mới ABC (2⭐️)"],
+    },
+    {
+      id: 3002,
+      date: "2026-12-27T09:30:00.000Z", // 2.5h old -> NOT overdue yet
+      text: "Mẫu câu mới DEF (2⭐️)",
+      unparsedLines: ["Mẫu câu mới DEF (2⭐️)"],
+    },
+  ];
+  const pendingPicks = [
+    {
+      // Early pre-match pick posted 5h ago for a match kicking off in 2h -> matched upcoming fixture, NOT broken
+      dedupeKey: "2026-12-27|arsenal|HANDICAP|-0.5",
+      date: "2026-12-27T07:00:00.000Z",
+      team: "Arsenal",
+      pickType: "HANDICAP",
+      handicap: -0.5,
+      rawLine: "Arsenal -0.5 (2⭐️)",
+    },
+    {
+      // Typo team posted 4.5h ago with no matching fixture -> overdue UNMATCHED_PICK
+      dedupeKey: "2026-12-27|clb la hoac|WIN|",
+      date: "2026-12-27T07:30:00.000Z",
+      team: "CLB La Hoac",
+      pickType: "WIN",
+      rawLine: "CLB La Hoac có 3 điểm (2⭐️)",
+    },
+  ];
+  const matches = [
+    {
+      source: "espn",
+      id: "espn:999",
+      date: "2026-12-27T14:00:00.000Z", // future kickoff
+      completed: false,
+      homeTeam: "Arsenal",
+      awayTeam: "Chelsea",
+      homeGoals: null,
+      awayGoals: null,
+    },
+  ];
+
+  const ledger = {
+    "pick:already-fixed": { status: "fixed", attempts: 1, lastAttemptAt: "2026-12-27T10:00:00.000Z" },
+  };
+  const issues = findOverdueIssues({
+    pending: pendingPicks,
+    unparsed: overdueUnparsed,
+    matches,
+    ledger,
+    now,
+    overdueMs: 4 * 60 * 60 * 1000,
+  });
+
+  assert.strictEqual(issues.length, 2);
+  assert.strictEqual(issues[0].kind, "UNPARSED_STARRED_MESSAGE");
+  assert.strictEqual(issues[0].key, "unparsed:3001");
+  assert.strictEqual(issues[1].kind, "UNMATCHED_PICK");
+  assert.strictEqual(issues[1].key, "pick:2026-12-27|clb la hoac|WIN|");
+
+  // 3) Cooldown & max attempts check
+  assert.strictEqual(
+    canAttemptAutofix(
+      "pick:x",
+      { "pick:x": { attempts: 1, status: "fixing", lastAttemptAt: "2026-12-27T11:00:00.000Z" } },
+      now
+    ),
+    false,
+    "Should respect 2h retry cooldown"
+  );
+  assert.strictEqual(
+    canAttemptAutofix(
+      "pick:x",
+      { "pick:x": { attempts: 2, status: "fixing", lastAttemptAt: "2026-12-27T08:00:00.000Z" } },
+      now
+    ),
+    false,
+    "Should stop after MAX_AUTOFIX_ATTEMPTS=2"
+  );
+  console.log("✅ Autofix 4h overdue detection & guardrail tests passed");
+}
+
 function runHistoricalBenchmark() {
   if (!fs.existsSync(STARRED_PATH)) {
     console.log("⚠️ tmp/starred.json not found, skipping historical benchmark.");
@@ -372,5 +486,6 @@ function runHistoricalBenchmark() {
 (async () => {
   runGraderUnitTests();
   await runFallbackCacheTests();
+  runAutofixDetectionTests();
   runHistoricalBenchmark();
 })();

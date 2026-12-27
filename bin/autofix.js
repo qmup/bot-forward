@@ -1,0 +1,901 @@
+const { execFileSync } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const config = require("../src/config");
+const state = require("../src/state");
+const { createClient } = require("../src/telegram");
+const { getText } = require("../src/forwarder/media");
+const { findOverdueIssues } = require("../src/picks/autofix");
+const { runGradeJob } = require("../src/picks/job");
+const {
+  fetchRecentMatches,
+  fetchFallbackMatchesForPicks,
+  findMatchForPick,
+} = require("../src/picks/livescore");
+const { findUnparsedStarredLines } = require("../src/picks/parser");
+const {
+  MAX_AUTOFIX_ATTEMPTS,
+  loadState,
+  getPendingPicks,
+  getUnparsedMessages,
+  recordParsedEvents,
+  recordUnparsedMessage,
+  promoteNewlyParsedMessages,
+  loadAutofixLedger,
+  saveAutofixLedger,
+  recordAutofixAttempt,
+} = require("../src/picks/store");
+
+const ROOT_DIR = path.join(__dirname, "..");
+const TMP_DIR = path.join(ROOT_DIR, "tmp");
+const CONTEXT_PATH = path.join(TMP_DIR, "autofix-context.json");
+const PROMPT_PATH = path.join(TMP_DIR, "autofix-prompt.txt");
+const SUMMARY_PATH = path.join(TMP_DIR, "autofix-summary.json");
+
+const ALLOWED_FILES = new Set([
+  "src/picks/parser.js",
+  "src/picks/team-aliases.json",
+  "src/picks/livescore.js",
+  "src/picks/grader.js",
+  "bin/test-parser.js",
+]);
+
+const STALE_SCAN_MS = 48 * 60 * 60 * 1000;
+const ALERT_THROTTLE_KEY = "picks:autofix:infra-alert-lock";
+const ALERT_THROTTLE_SEC = 12 * 60 * 60;
+
+function writeGithubOutput(key, value) {
+  const outPath = process.env.GITHUB_OUTPUT;
+  if (!outPath) return;
+  fs.appendFileSync(outPath, `${key}=${value}\n`, "utf8");
+}
+
+function runGit(args, options = {}) {
+  return execFileSync("git", args, {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...options,
+  }).trim();
+}
+
+async function sendPersonalNotification(messageText, { dryRun = false } = {}) {
+  console.log("\n=== PERSONAL NOTIFICATION ===\n" + messageText + "\n");
+  if (dryRun) return;
+  if (!config.apiId || !config.apiHash || !config.session || !config.NOTIFY_USER_ID) {
+    console.warn("Telegram credentials or NOTIFY_USER_ID missing; skipped notification.");
+    return;
+  }
+
+  const client = createClient({
+    connectionRetries: 5,
+    autoReconnect: false,
+  });
+
+  await client.connect();
+  try {
+    await client.sendMessage(config.NOTIFY_USER_ID, {
+      message: messageText,
+      linkPreview: false,
+    });
+    console.log(`Sent auto-fix notification to ${config.NOTIFY_USER_ID}`);
+  } finally {
+    await client.destroy();
+  }
+}
+
+const GRADED_LINE_RE =
+  /^\+\s+(.+?)\s+(\d+)-(\d+)\s+(.+?)\s+\(\s*[0-9]+(?:[.,][0-9]+)?\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?\s*\)\s*:/gmu;
+const HANDLED_MSG_REF_RE = /\[ref:msg#(\d+)\]/g;
+const HANDLED_PICK_REF_RE = /\[ref:pick#([^\]]+)\]/g;
+
+function extractTelegramGradingHistory(targetMsgsByTarget) {
+  const gradedReplyTargets = new Set();
+  const gradedMatches = [];
+  const handledMsgIds = new Set();
+  const handledPickKeys = new Set();
+
+  for (const [targetKey, msgs] of Object.entries(targetMsgsByTarget)) {
+    for (const m of msgs || []) {
+      const text = getText(m);
+      if (!text) continue;
+
+      let refM;
+      HANDLED_MSG_REF_RE.lastIndex = 0;
+      while ((refM = HANDLED_MSG_REF_RE.exec(text)) !== null) {
+        handledMsgIds.add(Number(refM[1]));
+      }
+      HANDLED_PICK_REF_RE.lastIndex = 0;
+      while ((refM = HANDLED_PICK_REF_RE.exec(text)) !== null) {
+        handledPickKeys.add(refM[1]);
+      }
+
+      let gm;
+      GRADED_LINE_RE.lastIndex = 0;
+      let hasGradedLine = false;
+      while ((gm = GRADED_LINE_RE.exec(text)) !== null) {
+        hasGradedLine = true;
+        gradedMatches.push({
+          dateMs: m.date ? m.date * 1000 : 0,
+          homeTeam: gm[1].trim(),
+          awayTeam: gm[4].trim(),
+        });
+      }
+
+      const replyId = m.replyTo?.replyToMsgId;
+      if (hasGradedLine && replyId) {
+        gradedReplyTargets.add(`${targetKey}:${replyId}`);
+      }
+    }
+  }
+
+  return {
+    gradedReplyTargets,
+    gradedMatches,
+    handledMsgIds,
+    handledPickKeys,
+  };
+}
+
+function isPickAlreadyGradedInTelegram(pick, forwardedMessageIds, history, teamsMatchFn) {
+  for (const [targetKey, fwdId] of Object.entries(forwardedMessageIds || {})) {
+    if (fwdId && history.gradedReplyTargets.has(`${targetKey}:${fwdId}`)) {
+      return true;
+    }
+  }
+
+  const pickMs = pick.date ? new Date(pick.date).getTime() : 0;
+  for (const gm of history.gradedMatches) {
+    if (pickMs && gm.dateMs) {
+      const diffHours = (gm.dateMs - pickMs) / 3600000;
+      if (diffHours < -3 || diffHours > 48) continue;
+    }
+
+    if (Array.isArray(pick.matchTeams) && pick.matchTeams.length === 2) {
+      const [t1, t2] = pick.matchTeams;
+      const bothMatch =
+        (teamsMatchFn(t1, gm.homeTeam) && teamsMatchFn(t2, gm.awayTeam)) ||
+        (teamsMatchFn(t1, gm.awayTeam) && teamsMatchFn(t2, gm.homeTeam));
+      if (bothMatch) return true;
+    } else if (pick.team) {
+      if (
+        teamsMatchFn(pick.team, gm.homeTeam) ||
+        teamsMatchFn(pick.team, gm.awayTeam)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = false } = {}) {
+  if (!config.apiId || !config.apiHash || !config.session) {
+    return { recoveredUnparsed: 0, recoveredPicks: 0 };
+  }
+
+  const { teamsMatch } = require("../src/picks/parser");
+  const nowMs = now.getTime();
+  const ledger = await loadAutofixLedger(now);
+  if (!ledger._deployedAt && !dryRun) {
+    // Baseline starts 12 hours before first activation to catch recent today's picks without ancient history
+    ledger._deployedAt = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
+    await saveAutofixLedger(ledger, now);
+  }
+
+  const baselineMs = ledger._deployedAt
+    ? new Date(ledger._deployedAt).getTime()
+    : nowMs - 24 * 60 * 60 * 1000;
+
+  const [store, existingUnparsed] = await Promise.all([
+    loadState(),
+    getUnparsedMessages(now),
+  ]);
+  const existingUnparsedIds = new Set(existingUnparsed.map((u) => u.id));
+  const gradedSet = new Set(store.graded);
+  const pendingKeys = new Set(store.pending.map((p) => p.dedupeKey));
+
+  const client = createClient({
+    connectionRetries: 3,
+    autoReconnect: false,
+  });
+
+  let recoveredUnparsed = 0;
+  let recoveredPicks = 0;
+
+  try {
+    await client.connect();
+    const sourceMsgs = await client.getMessages(config.SOURCE_GROUP_ID, {
+      limit: 40,
+    });
+
+    const targetMsgsByTarget = {};
+    for (const target of config.TARGETS) {
+      try {
+        targetMsgsByTarget[String(target)] = await client.getMessages(target, {
+          limit: 80,
+        });
+      } catch {
+        targetMsgsByTarget[String(target)] = [];
+      }
+    }
+
+    const history = extractTelegramGradingHistory(targetMsgsByTarget);
+
+    function findForwardedIds(sourceText) {
+      const trimmed = sourceText.trim();
+      const ids = {};
+      for (const target of config.TARGETS) {
+        const key = String(target);
+        const found = (targetMsgsByTarget[key] || []).find((m) => {
+          const t = getText(m).trim();
+          return t && (t === trimmed || t.startsWith(trimmed));
+        });
+        if (found?.id) ids[key] = found.id;
+      }
+      return ids;
+    }
+
+    for (const msg of sourceMsgs) {
+      if (!msg || !msg.date) continue;
+      const msgDateMs = msg.date * 1000;
+      if (msgDateMs < baselineMs || nowMs - msgDateMs > STALE_SCAN_MS) continue;
+
+      const text = getText(msg);
+      if (!text) continue;
+
+      const forwardedMessageIds = findForwardedIds(text);
+      const alreadyRepliedInTg = Object.entries(forwardedMessageIds).some(
+        ([tKey, fwdId]) =>
+          fwdId && history.gradedReplyTargets.has(`${tKey}:${fwdId}`)
+      );
+
+      const dateIso = new Date(msgDateMs).toISOString();
+      const parsed = findUnparsedStarredLines({
+        id: msg.id,
+        date: dateIso,
+        text,
+      });
+
+      if (
+        parsed.unparsedLines.length > 0 &&
+        !alreadyRepliedInTg &&
+        !history.handledMsgIds.has(msg.id) &&
+        !existingUnparsedIds.has(msg.id) &&
+        !ledger[`unparsed:${msg.id}`]
+      ) {
+        await recordUnparsedMessage(
+          {
+            id: msg.id,
+            date: dateIso,
+            text,
+            unparsedLines: parsed.unparsedLines,
+            forwardedMessageIds,
+          },
+          now
+        );
+        existingUnparsedIds.add(msg.id);
+        recoveredUnparsed += 1;
+      }
+
+      const missingPicks = parsed.picks.filter(
+        (p) =>
+          !gradedSet.has(p.dedupeKey) &&
+          !pendingKeys.has(p.dedupeKey) &&
+          !history.handledPickKeys.has(p.dedupeKey) &&
+          !isPickAlreadyGradedInTelegram(p, forwardedMessageIds, history, teamsMatch)
+      );
+      if (missingPicks.length > 0) {
+        if (Object.keys(forwardedMessageIds).length) {
+          for (const p of missingPicks) {
+            p.forwardedMessageIds = { ...forwardedMessageIds };
+          }
+        }
+        const res = await recordParsedEvents({ picks: missingPicks, upgrades: [] });
+        recoveredPicks += res.added;
+      }
+    }
+  } catch (err) {
+    console.warn("Telegram source scan warning:", err?.message || err);
+  } finally {
+    await client.destroy().catch(() => {});
+  }
+
+  if (recoveredUnparsed > 0 || recoveredPicks > 0) {
+    console.log(
+      `Recovered ungraded items from Telegram: +${recoveredUnparsed} unparsed msg(s), +${recoveredPicks} pick(s)`
+    );
+  }
+
+  return { recoveredUnparsed, recoveredPicks };
+}
+
+function sanitizeIssueForLlm(issue) {
+  if (issue.kind === "UNPARSED_STARRED_MESSAGE") {
+    return {
+      key: issue.key,
+      kind: issue.kind,
+      ageHours: issue.ageHours,
+      message: {
+        id: issue.message.id,
+        date: issue.message.date,
+        text: issue.message.text,
+        unparsedLines: issue.message.unparsedLines,
+      },
+    };
+  }
+
+  const { forwardedMessageIds, ...cleanPick } = issue.pick || {};
+  return {
+    key: issue.key,
+    kind: issue.kind,
+    ageHours: issue.ageHours,
+    pick: cleanPick,
+    matchedFixture: issue.matchedFixture || null,
+  };
+}
+
+function describeIssuesShort(issues) {
+  return issues
+    .map((issue) => {
+      if (issue.kind === "UNPARSED_STARRED_MESSAGE") {
+        return (issue.message?.unparsedLines || []).join(" | ") || `msg #${issue.message?.id}`;
+      }
+      return issue.pick?.rawLine || issue.key;
+    })
+    .join("; ");
+}
+
+function buildGeminiPrompt() {
+  return [
+    "You are maintaining the `bot-forward` football pick parser & livescore grader.",
+    "One or more starred (`⭐️`) Telegram picks have not produced a graded result 4+ hours after receipt.",
+    "",
+    "1. Read `tmp/autofix-context.json` to inspect:",
+    "   - `issues`: the exact overdue unparsed starred messages (`UNPARSED_STARRED_MESSAGE`), unmatched picks (`UNMATCHED_PICK`), or stuck matches (`STUCK_MATCH_STATUS`).",
+    "   - `availableFixtures`: all fixtures currently returned by `fetchRecentMatches` + `fetchFallbackMatchesForPicks` around those dates.",
+    "",
+    "2. Diagnose the root cause and fix it cleanly:",
+    "   - If `UNPARSED_STARRED_MESSAGE`: inspect `src/picks/parser.js` and support the new Vietnamese/English pick phrasing or team format without breaking existing rules.",
+    "   - If `UNMATCHED_PICK`: check `availableFixtures` first for the match under a different team spelling/accents/abbreviation and add lowercase alias -> canonical name in `src/picks/team-aliases.json` (never alias reserve/youth teams like II/B/U21 to first teams, and never alias distinct same-city clubs together).",
+    "   - If the match is missing from `availableFixtures` because ESPN's default `/scoreboard/header` omitted that league (note: `API_FOOTBALL_KEY` may not be configured), probe public ESPN league scoreboard endpoints such as `https://site.api.espn.com/apis/site/v2/sports/soccer/<leagueSlug>/scoreboard?dates=YYYYMMDD` (e.g. `eng.2`, `esp.2`, `ita.2`, `ger.2`, `fra.2`, `ned.1`, `por.1`, `tur.1`, `bel.1`, `sco.1`, `gre.1`, `aut.1`, `sui.1`, `den.1`, `nor.1`, `swe.1`, `pol.1`, `ksa.1`, `jpn.1`, `kor.1`, `aus.1`, `bra.1`, `arg.1`, `usa.1`, `mex.1`, `uefa.champions`, `uefa.europa`, `uefa.europa.conf`, `afc.champions`) and extend `src/picks/livescore.js` cleanly if found.",
+    "   - If `STUCK_MATCH_STATUS` or if the real-world fixture was genuinely postponed, cancelled, abandoned, or is an obscure match absent from all public APIs (NOT a code bug), DO NOT hardcode fake match scores; instead leave code untouched and mark `\"fixed\": false, \"unresolvable\": true` in `tmp/autofix-summary.json`.",
+    "",
+    "3. STRICT GUARDRAILS:",
+    "   - You may ONLY edit these files: `src/picks/parser.js`, `src/picks/team-aliases.json`, `src/picks/livescore.js`, `src/picks/grader.js`, `bin/test-parser.js`.",
+    "   - Add a regression test for the fixed case in `bin/test-parser.js`.",
+    "   - Run `npm run test:parser` and verify 100% of unit and benchmark tests pass.",
+    "   - Do NOT run git commit or git push.",
+    "",
+    "4. Always write `tmp/autofix-summary.json` with valid JSON:",
+    "{",
+    '  "fixed": true,',
+    '  "unresolvable": false,',
+    '  "commitMessage": "fix(picks): short English commit title",',
+    '  "summaryVi": "Tóm tắt ngắn gọn 1-2 câu tiếng Việt về nguyên nhân và những gì đã sửa"',
+    "}",
+  ].join("\n");
+}
+
+async function runPrepare({ now = new Date(), dryRun = false } = {}) {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  if (fs.existsSync(SUMMARY_PATH)) fs.rmSync(SUMMARY_PATH, { force: true });
+
+  await syncRecentSourceStarredMessages(now, { dryRun });
+
+  // First attempt normal promotion + grading in case matches recently finished
+  await runGradeJob({ now, dryRun, skipAutofixTrigger: true });
+
+  const [pending, unparsed, ledger] = await Promise.all([
+    getPendingPicks(now),
+    getUnparsedMessages(now),
+    loadAutofixLedger(now),
+  ]);
+
+  const candidateDates = [
+    ...pending.map((p) => p.date),
+    ...unparsed.map((u) => u.date),
+  ].filter(Boolean);
+
+  let allMatches = [];
+  if (pending.length || unparsed.length) {
+    const recent = await fetchRecentMatches(now, candidateDates);
+    const fallback = pending.length
+      ? await fetchFallbackMatchesForPicks(pending, now)
+      : [];
+    allMatches = [...recent, ...fallback];
+  }
+
+  const issues = findOverdueIssues({
+    pending,
+    unparsed,
+    matches: allMatches,
+    ledger,
+    now,
+  });
+
+  if (!issues.length) {
+    console.log("No overdue starred picks or unparsed messages (>= 4h) need auto-fix.");
+    writeGithubOutput("needs_fix", "false");
+    return { needsFix: false, issues: [] };
+  }
+
+  console.log(
+    `Preparing auto-fix context for ${issues.length} overdue item(s): ${issues
+      .map((i) => i.key)
+      .join(", ")}`
+  );
+
+  if (!dryRun) {
+    for (const issue of issues) {
+      await recordAutofixAttempt(issue.key, { status: "fixing" }, now);
+    }
+  }
+
+  const contextPayload = {
+    generatedAt: now.toISOString(),
+    overdueHoursThreshold: Number((config.OVERDUE_PICK_MS / 3600000).toFixed(2)),
+    apiFootballConfigured: Boolean(config.apiFootballKey),
+    issues: issues.map(sanitizeIssueForLlm),
+    availableFixtures: allMatches.map((m) => ({
+      source: m.source,
+      league: m.league,
+      date: m.date,
+      completed: m.completed,
+      statusDetail: m.statusDetail,
+      homeTeam: m.homeTeam,
+      awayTeam: m.awayTeam,
+      homeGoals: m.homeGoals,
+      awayGoals: m.awayGoals,
+      odds: m.odds || null,
+    })),
+  };
+
+  fs.writeFileSync(CONTEXT_PATH, JSON.stringify(contextPayload, null, 2), "utf8");
+  fs.writeFileSync(PROMPT_PATH, buildGeminiPrompt(), "utf8");
+  writeGithubOutput("needs_fix", "true");
+
+  return { needsFix: true, issues };
+}
+
+function enforceAllowedGitChanges() {
+  const raw = runGit(["status", "--porcelain", "-uall"]);
+  if (!raw) return [];
+
+  const changedAllowed = [];
+  const lines = raw.split(/\r?\n/).filter(Boolean);
+
+  for (const line of lines) {
+    const status = line.slice(0, 2);
+    let filePart = line.slice(3).trim();
+    if (filePart.includes(" -> ")) {
+      filePart = filePart.split(" -> ").pop().trim();
+    }
+    filePart = filePart.replace(/^"|"$/g, "");
+
+    if (!ALLOWED_FILES.has(filePart)) {
+      console.warn(`Reverting disallowed file modification: ${filePart} (${status})`);
+      const abs = path.join(ROOT_DIR, filePart);
+      if (status === "??") {
+        fs.rmSync(abs, { recursive: true, force: true });
+      } else {
+        try {
+          runGit(["checkout", "HEAD", "--", filePart]);
+        } catch {
+          fs.rmSync(abs, { recursive: true, force: true });
+        }
+      }
+      continue;
+    }
+
+    changedAllowed.push(filePart);
+  }
+
+  return [...new Set(changedAllowed)];
+}
+
+function clearPicksRequireCache() {
+  const picksDir = path.join(ROOT_DIR, "src", "picks") + path.sep;
+  for (const key of Object.keys(require.cache)) {
+    if (key.startsWith(picksDir)) {
+      delete require.cache[key];
+    }
+  }
+}
+
+function readSummaryFile() {
+  try {
+    if (fs.existsSync(SUMMARY_PATH)) {
+      return JSON.parse(fs.readFileSync(SUMMARY_PATH, "utf8"));
+    }
+  } catch (err) {
+    console.warn("Could not parse tmp/autofix-summary.json:", err.message);
+  }
+  return null;
+}
+
+function sanitizeCommitMessage(raw) {
+  const cleaned = String(raw || "")
+    .split(/\r?\n/)[0]
+    .replace(/[^\x20-\x7EÀ-ỹ]/g, "")
+    .trim();
+  if (!cleaned) return "fix(picks): auto-fix overdue starred pick handling";
+  if (!/^(?:fix|feat|chore)/i.test(cleaned)) {
+    return `fix(picks): ${cleaned}`.slice(0, 100);
+  }
+  return cleaned.slice(0, 100);
+}
+
+async function verifyResolvedIssues(context, now = new Date()) {
+  clearPicksRequireCache();
+  const freshParser = require("../src/picks/parser");
+  const freshLivescore = require("../src/picks/livescore");
+
+  const candidateDates = [];
+  const pendingToCheck = [];
+  for (const issue of context.issues || []) {
+    if (issue.message?.date) candidateDates.push(issue.message.date);
+    if (issue.pick?.date) {
+      candidateDates.push(issue.pick.date);
+      pendingToCheck.push(issue.pick);
+    }
+  }
+
+  const recent = await freshLivescore.fetchRecentMatches(now, candidateDates);
+  const fallback = pendingToCheck.length
+    ? await freshLivescore.fetchFallbackMatchesForPicks(pendingToCheck, now)
+    : [];
+  const allMatches = [...recent, ...fallback];
+
+  const resolvedKeys = [];
+  for (const issue of context.issues || []) {
+    if (issue.kind === "UNPARSED_STARRED_MESSAGE") {
+      const parsed = freshParser.findUnparsedStarredLines(issue.message);
+      if (parsed.picks.length > 0 || parsed.upgrades.length > 0) {
+        resolvedKeys.push(issue.key);
+      }
+    } else if (issue.kind === "UNMATCHED_PICK" && issue.pick) {
+      const refreshedPick = {
+        ...issue.pick,
+        team: issue.pick.teamRaw
+          ? freshParser.normalizeTeam(issue.pick.teamRaw)
+          : issue.pick.team,
+      };
+      const match = freshLivescore.findMatchForPick(refreshedPick, allMatches);
+      if (match) {
+        resolvedKeys.push(issue.key);
+      } else if (issue.pick.rawLine) {
+        const reparsed = freshParser.parseMessage({
+          id: issue.pick.messageId,
+          date: issue.pick.date,
+          text: issue.pick.matchHeader
+            ? `${issue.pick.matchHeader}\n${issue.pick.rawLine}`
+            : issue.pick.rawLine,
+        });
+        if (
+          reparsed.picks.some(
+            (p) => freshLivescore.findMatchForPick(p, allMatches) != null
+          )
+        ) {
+          resolvedKeys.push(issue.key);
+        }
+      }
+    } else if (issue.kind === "STUCK_MATCH_STATUS" && issue.pick) {
+      const match = freshLivescore.findMatchForPick(issue.pick, allMatches);
+      if (match && match.completed && match.homeGoals != null && match.awayGoals != null) {
+        resolvedKeys.push(issue.key);
+      }
+    }
+  }
+
+  return {
+    resolvedKeys,
+    freshParser,
+    freshJob: require("../src/picks/job"),
+    freshStore: require("../src/picks/store"),
+  };
+}
+
+async function refreshExistingPendingPicks(freshParser) {
+  const store = await loadState();
+  let updated = false;
+
+  const refreshedPending = store.pending.map((pick) => {
+    let nextPick = { ...pick };
+    if (pick.rawLine) {
+      const reparsed = freshParser.parseMessage({
+        id: pick.messageId,
+        date: pick.date,
+        text: pick.matchHeader ? `${pick.matchHeader}\n${pick.rawLine}` : pick.rawLine,
+      });
+      if (reparsed.picks.length === 1) {
+        const rp = reparsed.picks[0];
+        nextPick = {
+          ...rp,
+          stars: pick.stars,
+          initialStars: pick.initialStars,
+          forwardedMessageIds: pick.forwardedMessageIds,
+        };
+      }
+    }
+    if (nextPick.teamRaw) {
+      nextPick.team = freshParser.normalizeTeam(nextPick.teamRaw);
+    }
+    if (JSON.stringify(nextPick) !== JSON.stringify(pick)) {
+      updated = true;
+    }
+    return nextPick;
+  });
+
+  if (updated) {
+    if (state.hasRedis()) {
+      await state.setJson("picks:pending", refreshedPending);
+    }
+  }
+}
+
+function formatIssueRefTags(issues) {
+  return (issues || [])
+    .map((issue) => {
+      if (issue.kind === "UNPARSED_STARRED_MESSAGE" && issue.message?.id != null) {
+        return `[ref:msg#${issue.message.id}]`;
+      }
+      if (issue.pick?.dedupeKey) {
+        return `[ref:pick#${issue.pick.dedupeKey}]`;
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join(" ");
+}
+
+async function handleUnresolvedOutcome(context, summary, geminiOutcome, now, { dryRun = false } = {}) {
+  writeGithubOutput("deployed", "false");
+  const issues = context.issues || [];
+  const issueDesc = describeIssuesShort(issues);
+
+  if (geminiOutcome && geminiOutcome !== "success") {
+    // Roll back attempt count on infra failure (e.g. missing GEMINI_API_KEY) and alert at most once per 12h
+    if (!dryRun) {
+      const ledger = await loadAutofixLedger(now);
+      for (const issue of issues) {
+        if (ledger[issue.key]) {
+          ledger[issue.key].attempts = Math.max(0, (ledger[issue.key].attempts || 1) - 1);
+          ledger[issue.key].status = "retry_pending";
+        }
+      }
+      await saveAutofixLedger(ledger, now);
+    }
+
+    let shouldAlert = true;
+    if (!dryRun && state.hasRedis()) {
+      const lock = await state.acquireLock(ALERT_THROTTLE_KEY, ALERT_THROTTLE_SEC);
+      shouldAlert = Boolean(lock);
+    }
+
+    if (shouldAlert) {
+      await sendPersonalNotification(
+        [
+          "⚠️ Auto-fix phát hiện kèo gắn ⭐️ quá 4h chưa có kết quả nhưng bước chạy Gemini CLI gặp lỗi:",
+          `• Kèo: ${issueDesc}`,
+          "• Kiểm tra `GEMINI_API_KEY` trong GitHub Actions Secrets của repo `qmup/bot-forward`.",
+        ].join("\n"),
+        { dryRun }
+      );
+    }
+    return { deployed: false, reason: "gemini_step_failed" };
+  }
+
+  const ledger = await loadAutofixLedger(now);
+  const exhausted = [];
+  for (const issue of issues) {
+    const entry = ledger[issue.key] || { attempts: 1 };
+    const isUnresolvable =
+      Boolean(summary?.unresolvable) ||
+      !state.hasRedis() ||
+      Number(entry.attempts || 1) >= MAX_AUTOFIX_ATTEMPTS;
+    if (isUnresolvable) {
+      entry.status = "unresolvable";
+      entry.note = summary?.summaryVi || "Unresolvable after max attempts";
+      ledger[issue.key] = entry;
+      exhausted.push(issue);
+    }
+  }
+
+  if (!dryRun && exhausted.length > 0) {
+    await saveAutofixLedger(ledger, now);
+  }
+
+  if (exhausted.length > 0) {
+    const reasonText =
+      summary?.summaryVi ||
+      `Không tìm được dữ liệu trận đấu sau ${MAX_AUTOFIX_ATTEMPTS} lần tự kiểm tra (có thể trận bị hoãn/huỷ hoặc giải đấu không nằm trên API livescore).`;
+    const refTags = formatIssueRefTags(exhausted);
+    await sendPersonalNotification(
+      [
+        "ℹ️ Kèo gắn ⭐️ quá 4h chưa có kết quả (không phải lỗi sửa code tự động):",
+        `• Kèo: ${describeIssuesShort(exhausted)}`,
+        `• Chi tiết: ${reasonText}`,
+        refTags ? `• Mã theo dõi: ${refTags}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      { dryRun }
+    );
+  }
+
+  return { deployed: false, reason: "no_verified_fix" };
+}
+
+async function runFinalize({ now = new Date(), dryRun = false } = {}) {
+  if (!fs.existsSync(CONTEXT_PATH)) {
+    console.log("No tmp/autofix-context.json found; nothing to finalize.");
+    return { deployed: false, reason: "no_context" };
+  }
+
+  const context = JSON.parse(fs.readFileSync(CONTEXT_PATH, "utf8"));
+  const summary = readSummaryFile();
+  const geminiOutcome = process.env.GEMINI_STEP_OUTCOME || "success";
+
+  const changedFiles = enforceAllowedGitChanges();
+  if (!changedFiles.length) {
+    console.log("No allowlisted files were modified by Gemini.");
+    return handleUnresolvedOutcome(context, summary, geminiOutcome, now, { dryRun });
+  }
+
+  console.log(`Allowlisted files modified: ${changedFiles.join(", ")}`);
+
+  // Gate 1: Run full parser & grader test suite deterministically
+  try {
+    execFileSync("npm", ["run", "test:parser"], {
+      cwd: ROOT_DIR,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    console.log("Test gate passed: npm run test:parser");
+  } catch (err) {
+    const errTail = String(err.stderr || err.stdout || err.message || "").slice(-400);
+    console.error("Test gate FAILED; reverting candidate changes:\n", errTail);
+    runGit(["checkout", "HEAD", "--", ...changedFiles]);
+    await sendPersonalNotification(
+      [
+        "⚠️ Auto-fix thử sửa code cho kèo gắn ⭐️ quá hạn nhưng không vượt qua `npm run test:parser` (đã chặn deploy bản lỗi):",
+        `• Kèo: ${describeIssuesShort(context.issues || [])}`,
+        `• Lỗi test: ${errTail.split(/\r?\n/).slice(-3).join(" | ")}`,
+      ].join("\n"),
+      { dryRun }
+    );
+    return { deployed: false, reason: "test_failed" };
+  }
+
+  // Gate 2: Verify the change actually resolves >= 1 overdue issue
+  const verification = await verifyResolvedIssues(context, now);
+  if (!verification.resolvedKeys.length) {
+    console.warn("Modified files passed tests but did not resolve any overdue issue; reverting.");
+    runGit(["checkout", "HEAD", "--", ...changedFiles]);
+    return handleUnresolvedOutcome(context, summary, geminiOutcome, now, { dryRun });
+  }
+
+  console.log(`Verified fix resolves: ${verification.resolvedKeys.join(", ")}`);
+
+  // Gate 3: Commit & push to main so Vercel auto-deploys
+  const commitMsg = sanitizeCommitMessage(summary?.commitMessage);
+  let shortSha = "dry-run";
+  let commitUrl = `https://github.com/${config.githubRepo}`;
+
+  if (!dryRun) {
+    runGit(["config", "user.name", "Quan"]);
+    runGit(["config", "user.email", "quannmse@gmail.com"]);
+    runGit(["add", "--", ...changedFiles]);
+    runGit(["commit", "-m", commitMsg]);
+
+    if (process.env.GITHUB_TOKEN && config.githubRepo) {
+      const authedUrl = `https://x-access-token:${process.env.GITHUB_TOKEN}@github.com/${config.githubRepo}.git`;
+      runGit(["remote", "set-url", "origin", authedUrl]);
+    }
+
+    runGit(["pull", "--rebase", "origin", "main"]);
+    runGit(["push", "origin", "HEAD:main"]);
+
+    const fullSha = runGit(["rev-parse", "HEAD"]);
+    shortSha = fullSha.slice(0, 7);
+    commitUrl = `https://github.com/${config.githubRepo}/commit/${fullSha}`;
+    console.log(`Pushed auto-fix commit ${shortSha} to origin/main.`);
+  }
+
+  // Step 4: Promote newly parseable messages, refresh pending picks, and grade retroactively
+  if (!dryRun) {
+    await verification.freshStore.promoteNewlyParsedMessages(
+      now,
+      verification.freshParser.findUnparsedStarredLines
+    );
+    await refreshExistingPendingPicks(verification.freshParser);
+  }
+
+  const gradeRes = await verification.freshJob.runGradeJob({
+    now,
+    dryRun,
+    skipAutofixTrigger: true,
+  });
+
+  if (!dryRun) {
+    for (const key of verification.resolvedKeys) {
+      await verification.freshStore.recordAutofixAttempt(
+        key,
+        {
+          status: "fixed",
+          commitSha: shortSha,
+          incrementAttempt: false,
+        },
+        now
+      );
+    }
+  }
+
+  // Step 5: Send concise summary + deploy notification to Minh Quân (@doom_victor_von)
+  const summaryLine =
+    summary?.summaryVi || commitMsg.replace(/^fix(?:\([^)]+\))?:\s*/i, "");
+  const retroStatus =
+    gradeRes.graded > 0 && gradeRes.formattedText
+      ? `Đã chấm & gửi bù:\n${gradeRes.formattedText}`
+      : "Đã khớp kèo vào hàng đợi, bot sẽ tự gửi kết quả ngay khi trận đấu kết thúc.";
+
+  const refTags = formatIssueRefTags(context.issues || []);
+  const notifyLines = [
+    `🛠 Đã tự động fix & deploy bản mới (${shortSha})!`,
+    `• Kèo kẹt: ${describeIssuesShort(context.issues || [])}`,
+    `• Đã sửa: ${summaryLine}`,
+    `• File: ${changedFiles.join(", ")}`,
+    `• ${retroStatus}`,
+    `• Commit: ${commitUrl}`,
+    refTags ? `• Mã theo dõi: ${refTags}` : "",
+  ].filter(Boolean);
+
+  await sendPersonalNotification(notifyLines.join("\n"), { dryRun });
+  writeGithubOutput("deployed", dryRun ? "false" : "true");
+
+  return {
+    deployed: !dryRun,
+    shortSha,
+    changedFiles,
+    resolvedKeys: verification.resolvedKeys,
+    retroGraded: gradeRes.graded,
+  };
+}
+
+async function main() {
+  const mode = process.argv[2] || "prepare";
+  const dryRun = process.argv.includes("--dry-run");
+
+  if (mode === "prepare") {
+    const res = await runPrepare({ dryRun });
+    console.log("Autofix prepare done:", JSON.stringify({ needsFix: res.needsFix, count: res.issues.length }));
+    return;
+  }
+
+  if (mode === "finalize") {
+    const res = await runFinalize({ dryRun });
+    console.log("Autofix finalize done:", JSON.stringify(res));
+    return;
+  }
+
+  throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare" or "finalize")`);
+}
+
+if (require.main === module) {
+  main()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error("Autofix error:", err?.stack || err?.message || err);
+      process.exit(1);
+    });
+}
+
+module.exports = {
+  ALLOWED_FILES,
+  sanitizeIssueForLlm,
+  sanitizeCommitMessage,
+  runPrepare,
+  runFinalize,
+};

@@ -7,6 +7,8 @@
     "get-id": "node bin/get-id.js",
     "export": "node bin/export.js",
     "grade": "node bin/grade.js",
+    "autofix:prepare": "node bin/autofix.js prepare",
+    "autofix:finalize": "node bin/autofix.js finalize",
     "test:parser": "node bin/test-parser.js"
   },
   "keywords": [],

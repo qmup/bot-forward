@@ -9,7 +9,7 @@ const ESPN_HEADER_URL =
 const API_FOOTBALL_URL = "https://v3.football.api-sports.io/fixtures";
 const FALLBACK_MIN_AGE_MS = 90 * 60 * 1000;
 const FALLBACK_LIVE_MIN_AGE_MS = 15 * 60 * 1000;
-const FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FALLBACK_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 const AF_CACHE_KEY = "picks:af-cache";
 const AF_LOCAL_CACHE_PATH = path.join(
   __dirname,
@@ -167,32 +167,43 @@ async function fetchFootballDataMatches(fromDate, toDate) {
   });
 }
 
-async function fetchRecentMatches(now = new Date()) {
+async function fetchRecentMatches(now = new Date(), extraDates = []) {
   const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
   const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
-  const tasks = [
-    fetchEspnMatches(yyyymmdd(yesterday)).catch((err) => {
-      console.warn("ESPN yesterday failed:", err.message);
+  const espnDates = new Set([yyyymmdd(yesterday), yyyymmdd(now)]);
+  let minFdDate = yesterday;
+  let maxFdDate = tomorrow;
+
+  for (const d of extraDates) {
+    if (!d) continue;
+    const dt = d instanceof Date ? d : new Date(d);
+    if (Number.isNaN(dt.getTime())) continue;
+    espnDates.add(yyyymmdd(dt));
+    if (dt < minFdDate) minFdDate = dt;
+    if (dt > maxFdDate) maxFdDate = dt;
+  }
+
+  const espnTasks = [...espnDates].map((dStr) =>
+    fetchEspnMatches(dStr).catch((err) => {
+      console.warn(`ESPN ${dStr} failed:`, err.message);
       return [];
-    }),
-    fetchEspnMatches(yyyymmdd(now)).catch((err) => {
-      console.warn("ESPN today failed:", err.message);
-      return [];
-    }),
-    fetchFootballDataMatches(yesterday, tomorrow).catch((err) => {
+    })
+  );
+
+  const [espnLists, fdMatches] = await Promise.all([
+    Promise.all(espnTasks),
+    fetchFootballDataMatches(minFdDate, maxFdDate).catch((err) => {
       console.warn("football-data failed:", err.message);
       return [];
     }),
-  ];
-
-  const [espnPrev, espnToday, fdMatches] = await Promise.all(tasks);
+  ]);
 
   // Merge: ESPN first (has odds + wider league coverage), then football-data
   const seenEspn = new Set();
   const merged = [];
 
-  for (const m of [...espnPrev, ...espnToday]) {
+  for (const m of espnLists.flat()) {
     if (seenEspn.has(m.id)) continue;
     seenEspn.add(m.id);
     merged.push(m);

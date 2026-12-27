@@ -1,0 +1,111 @@
+name: Auto-Fix Overdue Starred Picks
+
+on:
+  repository_dispatch:
+    types: [autofix-overdue-picks]
+  schedule:
+    # Hourly cloud watchdog (24/7): exits in ~3s with 0 Gemini tokens when nothing is overdue >= 4h
+    - cron: "12 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autofix-overdue-picks
+  cancel-in-progress: false
+
+jobs:
+  autofix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (isolated git credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 5
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Diagnose overdue starred picks (>= 4h)
+        id: prepare
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION: ${{ secrets.SESSION }}
+          FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          KV_REST_API_URL: ${{ secrets.KV_REST_API_URL }}
+          KV_REST_API_TOKEN: ${{ secrets.KV_REST_API_TOKEN }}
+          NOTIFY_USER_ID: ${{ secrets.NOTIFY_USER_ID }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: node bin/autofix.js prepare
+
+      - name: Run Gemini CLI auto-fix (least-privilege sandbox)
+        id: gemini
+        if: steps.prepare.outputs.needs_fix == 'true'
+        continue-on-error: true
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY secret is missing in GitHub Actions."
+            exit 1
+          fi
+          npm install -g @google/gemini-cli@latest
+          MODEL_ARG=()
+          if [ -n "$GEMINI_MODEL" ]; then
+            MODEL_ARG=(-m "$GEMINI_MODEL")
+          fi
+          gemini --approval-mode=yolo "${MODEL_ARG[@]}" -p "$(cat tmp/autofix-prompt.txt)"
+
+      - name: Verify tests, auto-push deploy, retro-grade & notify Telegram
+        id: finalize
+        if: always() && steps.prepare.outputs.needs_fix == 'true'
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION: ${{ secrets.SESSION }}
+          FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          KV_REST_API_URL: ${{ secrets.KV_REST_API_URL }}
+          KV_REST_API_TOKEN: ${{ secrets.KV_REST_API_TOKEN }}
+          NOTIFY_USER_ID: ${{ secrets.NOTIFY_USER_ID }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_STEP_OUTCOME: ${{ steps.gemini.outcome }}
+        run: node bin/autofix.js finalize
+
+      - name: Deploy new fix to PM2 VPS via SSH (when VPS_HOST is configured)
+        if: steps.finalize.outputs.deployed == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "VPS SSH secrets not configured; relying on Git push / Vercel deploy."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps
+          chmod 600 ~/.ssh/id_vps
+          PORT_VAL="${VPS_PORT:-22}"
+          ssh-keyscan -p "$PORT_VAL" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          APP_DIR="${VPS_APP_DIR:-~/bot-forward}"
+          ssh -i ~/.ssh/id_vps -p "$PORT_VAL" "${VPS_USER}@${VPS_HOST}" \
+            "cd ${APP_DIR} && git pull --ff-only origin main && npm install --omit=dev && (pm2 reload ecosystem.config.js || pm2 restart all)"
+          rm -f ~/.ssh/id_vps

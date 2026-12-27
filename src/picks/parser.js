@@ -495,6 +495,45 @@ function teamsMatch(pickTeam, apiTeam) {
   return false;
 }
 
+function isCandidateStarredPickLine(line) {
+  if (!line || RECAP_RE.test(line)) return false;
+  const ratingMatch = line.match(RATING_RE);
+  if (!ratingMatch) return false;
+
+  const beforeRatingRaw = line.slice(0, ratingMatch.index);
+  const afterRatingRaw = line.slice(ratingMatch.index + ratingMatch[0].length).trim();
+  if (beforeRatingRaw.length > 90) return false;
+  if (/^(?:đúng|sai)\s+\d+%/i.test(afterRatingRaw)) return false;
+
+  return parseNumber(ratingMatch[1]) != null;
+}
+
+function findUnparsedStarredLines(msg) {
+  const parsed = parseMessage(msg);
+  if (!msg || !msg.text) {
+    return { ...parsed, unparsedLines: [] };
+  }
+
+  const handledLines = new Set([
+    ...parsed.picks.map((p) => p.rawLine),
+    ...parsed.upgrades.map((u) => u.rawLine),
+  ]);
+
+  const lines = msg.text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const unparsedLines = lines.filter(
+    (line) => isCandidateStarredPickLine(line) && !handledLines.has(line)
+  );
+
+  return {
+    ...parsed,
+    unparsedLines,
+  };
+}
+
 module.exports = {
   normalizeTeam,
   isKnownTeam,
@@ -503,4 +542,6 @@ module.exports = {
   parseMatchHeader,
   parseMessage,
   parseMessages,
+  isCandidateStarredPickLine,
+  findUnparsedStarredLines,
 };

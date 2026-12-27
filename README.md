@@ -44,6 +44,19 @@ vercel schedules invoke pick-grader
 
 Đổi `SESSION` hoặc ID nhóm: cập nhật env trên Vercel / `src/config.js`, rồi deploy lại.
 
+## Tự động sửa lỗi & deploy khi kèo gắn sao quá hạn (Auto-Fix 24/7)
+
+Khi có tin nhắn gắn `⭐️` sau **4 tiếng** kể từ lúc nhận tin mà vẫn chưa trả kết quả (do mẫu câu mới chưa parse được hoặc thiếu tên đội / giải đấu khi dò tỉ số):
+
+1. Hệ thống ghi nhận tin chưa parse (`picks:unparsed`) kèm ID tin đã forward và kiểm tra hàng đợi `picks:pending`.
+2. GitHub Actions ([.github/workflows/autofix-picks.yml](.github/workflows/autofix-picks.yml)) chạy tự động mỗi giờ (hoặc ngay lập tức qua webhook `repository_dispatch` nếu cấu hình `GITHUB_PAT` trên Vercel).
+3. **Gemini CLI** chạy trong bước cô lập quyền (không tiếp xúc `SESSION` hay token Redis/Git), tự chẩn đoán và sửa các file được phép (`src/picks/*`, `bin/test-parser.js`).
+4. Chốt kiểm duyệt tự động bắt buộc chạy pass `npm run test:parser` và xác nhận kèo đang kẹt đã được giải quyết, sau đó tự `git push` lên `main` (Vercel tự động deploy), **chấm & gửi bù kết quả**, đồng thời gửi thông báo tóm tắt bản sửa về Telegram cá nhân (`NOTIFY_USER_ID`).
+
+Secrets cần có trên GitHub Actions (`Settings → Secrets and variables → Actions`):
+- `GEMINI_API_KEY` (từ [Google AI Studio](https://aistudio.google.com/apikey))
+- `API_ID`, `API_HASH`, `SESSION`, `FOOTBALL_DATA_TOKEN`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `NOTIFY_USER_ID` (và tuỳ chọn `API_FOOTBALL_KEY`).
+
 ## Máy chủ luôn bật (PM2)
 
 ```bash

@@ -1,8 +1,8 @@
 const { Api } = require("telegram");
 const { CustomFile } = require("telegram/client/uploads");
 const { TARGETS } = require("../config");
-const { parseMessage } = require("../picks/parser");
-const { recordParsedEvents } = require("../picks/store");
+const { findUnparsedStarredLines } = require("../picks/parser");
+const { recordParsedEvents, recordUnparsedMessage } = require("../picks/store");
 const {
   getText,
   getDocumentSize,
@@ -147,11 +147,12 @@ async function sendOtherMediaToTargets(client, msg) {
 async function capturePicksFromMessage(msg, text, forwardedMessageIds = {}) {
   if (!text) return;
   try {
-    const parsed = parseMessage({
+    const dateIso = msg.date
+      ? new Date(msg.date * 1000).toISOString()
+      : new Date().toISOString();
+    const parsed = findUnparsedStarredLines({
       id: msg.id,
-      date: msg.date
-        ? new Date(msg.date * 1000).toISOString()
-        : new Date().toISOString(),
+      date: dateIso,
       text,
     });
     if (parsed.picks.length || parsed.upgrades.length) {
@@ -163,6 +164,18 @@ async function capturePicksFromMessage(msg, text, forwardedMessageIds = {}) {
       const res = await recordParsedEvents(parsed);
       console.log(
         `Captured picks from msg ${msg.id}: +${res.added} pick(s), ${res.upgraded} upgrade(s)`
+      );
+    }
+    if (parsed.unparsedLines.length) {
+      await recordUnparsedMessage({
+        id: msg.id,
+        date: dateIso,
+        text,
+        unparsedLines: parsed.unparsedLines,
+        forwardedMessageIds: { ...forwardedMessageIds },
+      });
+      console.log(
+        `Recorded ${parsed.unparsedLines.length} unparsed starred line(s) from msg ${msg.id}`
       );
     }
   } catch (err) {

@@ -12,6 +12,13 @@ const TARGET_GROUP_ID = 1078433024;
 
 const TARGETS = [TARGET_USER_ID, TARGET_GROUP_ID];
 
+// Personal Telegram ID for auto-fix & deploy notifications: Minh Quân / Doom (@doom_victor_von)
+const NOTIFY_USER_ID = Number(process.env.NOTIFY_USER_ID) || 1078433024;
+
+// Trigger auto-fix when a starred message/pick has no result 4 hours after receipt
+const OVERDUE_PICK_MS =
+  Number(process.env.OVERDUE_PICK_MS) || 4 * 60 * 60 * 1000;
+
 const TIMEZONE = "Asia/Ho_Chi_Minh";
 
 // Polling mode (Vercel): keeps each run well inside the Hobby 300s limit.
@@ -28,8 +35,12 @@ module.exports = {
   phone: process.env.PHONE,
   footballDataToken: process.env.FOOTBALL_DATA_TOKEN,
   apiFootballKey: process.env.API_FOOTBALL_KEY,
+  githubRepo: process.env.GITHUB_REPO || "qmup/bot-forward",
+  githubPat: process.env.GITHUB_PAT || "",
   SOURCE_GROUP_ID,
   TARGETS,
+  NOTIFY_USER_ID,
+  OVERDUE_PICK_MS,
   TIMEZONE,
   POLL_MAX_MESSAGES,
   POLL_MAX_FILE_BYTES,
