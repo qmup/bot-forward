@@ -86,13 +86,14 @@
       "description": "Số bàn thua tối đa cho NO_HEAVY_LOSS (vd: 2 nếu nói 'ko thua nhiều hơn 2 bàn cách biệt')"
     },
     "stars": {
-      "type": "number",
-      "minimum": 0.5,
-      "maximum": 10
+      "oneOf": [
+        { "type": "number", "minimum": 0.5, "maximum": 10 },
+        { "type": "string", "description": "Ký hiệu mức độ yêu thích đặc biệt, vd: '🛳️'" }
+      ]
     },
     "initialStars": {
-      "type": ["number", "null"],
-      "description": "Số sao ban đầu trước khi có tin nâng cấp sao (nếu được nâng cấp)"
+      "type": ["number", "string", "null"],
+      "description": "Mức sao ban đầu trước khi có tin nâng cấp (nếu được nâng cấp)"
     },
     "period": {
       "type": "string",

@@ -85,7 +85,7 @@ async function sendPersonalNotification(messageText, { dryRun = false } = {}) {
 }
 
 const GRADED_LINE_RE =
-  /^\+\s+(.+?)\s+(\d+)-(\d+)\s+(.+?)\s+\(\s*[0-9]+(?:[.,][0-9]+)?\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?\s*\)\s*:/gmu;
+  /^\+\s+(.+?)\s+(\d+)-(\d+)\s+(.+?)\s+\(\s*(?:[0-9]+(?:[.,][0-9]+)?\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?|[0-9.,]*\s*[🛳🚢⛵🛥]\uFE0F?)\s*\)\s*:/gmu;
 const UNRESOLVABLE_KEO_RE =
   /ℹ️ Kèo gắn ⭐️ quá 4h chưa có kết quả[\s\S]*?• Kèo:\s*(.+)/gu;
 

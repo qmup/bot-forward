@@ -4,7 +4,7 @@ const config = require("../src/config");
 const { createClient } = require("../src/telegram");
 const { getText } = require("../src/forwarder/media");
 
-const STAR_REGEX = /[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]/u;
+const STAR_REGEX = /[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰🛳🚢⛵🛥]/u;
 
 function parseArgs(argv) {
   const args = {

@@ -23,6 +23,7 @@ const OUTCOME_BADGE = {
 };
 
 function formatStars(stars) {
+  if (typeof stars === "string") return stars;
   return `${String(stars).replace(".", ",")}⭐️`;
 }
 

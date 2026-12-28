@@ -1,18 +1,29 @@
 const aliases = require("./team-aliases.json");
 
 const STAR_CHAR = "[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]";
+const SHIP_CHAR = "[🛳🚢⛵🛥]";
 const RATING_RE = new RegExp(
-  `\\(\\s*([0-9]+(?:[.,][0-9]+)?)\\s*${STAR_CHAR}\\uFE0F?\\s*\\)`,
+  `\\(\\s*(?:([0-9]+(?:[.,][0-9]+)?)\\s*${STAR_CHAR}\\uFE0F?|([0-9]+(?:[.,][0-9]+)?)?\\s*(${SHIP_CHAR}\\uFE0F?))\\s*\\)`,
   "u"
 );
 const UPGRADE_RE = new RegExp(
-  `(?:nâng\\s+cấp\\s+lên(?:\\s+thành)?|trận\\s+này\\s*=)\\s*([0-9]+(?:[.,][0-9]+)?)\\s*${STAR_CHAR}\\uFE0F?`,
+  `(?:nâng\\s+cấp\\s+lên(?:\\s+thành)?|trận\\s+này\\s*=)\\s*(?:([0-9]+(?:[.,][0-9]+)?)\\s*${STAR_CHAR}\\uFE0F?|([0-9]+(?:[.,][0-9]+)?)?\\s*(${SHIP_CHAR}\\uFE0F?))`,
   "iu"
 );
 const RECAP_RE = new RegExp(
-  `^[+\\-•👉]\\s*(?:\\d+\\/\\d+\\s*:\\s*)?.*\\(\\s*[0-9.,]+\\s*${STAR_CHAR}\\uFE0F?\\s*\\)\\s*[:：]`,
+  `^[+\\-•👉]\\s*(?:\\d+\\/\\d+\\s*:\\s*)?.*\\(\\s*(?:[0-9.,]+\\s*${STAR_CHAR}\\uFE0F?|[0-9.,]*\\s*${SHIP_CHAR}\\uFE0F?)\\s*\\)\\s*[:：]`,
   "u"
 );
+
+function extractRatingFromMatch(m) {
+  if (!m) return null;
+  if (m[1] != null) return parseNumber(m[1]);
+  if (m[3] != null) {
+    const prefix = m[2] ? String(m[2]).replace(".", ",") : "";
+    return `${prefix}🛳️`;
+  }
+  return null;
+}
 const MATCH_HEADER_RE =
   /^(?:[✅👉🔥⚽📌⚡]\s*)?(\d{1,2})[hg](\d{0,2})\s*:\s*(.+?)\s*[-–—]\s*(.+)$/iu;
 
@@ -175,7 +186,7 @@ function parsePickLine(line, msg, headerInfo) {
   if (beforeRatingRaw.length > 90) return null;
   if (/^(?:đúng|sai)\s+\d+%/i.test(afterRatingRaw)) return null;
 
-  const stars = parseNumber(ratingMatch[1]);
+  const stars = extractRatingFromMatch(ratingMatch);
   if (stars == null) return null;
 
   const bodyBefore = stripLinePrefix(beforeRatingRaw);
@@ -351,7 +362,7 @@ function parseUpgradeLine(line, msg) {
   const m = line.match(UPGRADE_RE);
   if (!m) return null;
 
-  const newStars = parseNumber(m[1]);
+  const newStars = extractRatingFromMatch(m);
   if (newStars == null) return null;
 
   const cleaned = stripLinePrefix(line);
@@ -505,7 +516,7 @@ function isCandidateStarredPickLine(line) {
   if (beforeRatingRaw.length > 90) return false;
   if (/^(?:đúng|sai)\s+\d+%/i.test(afterRatingRaw)) return false;
 
-  return parseNumber(ratingMatch[1]) != null;
+  return extractRatingFromMatch(ratingMatch) != null;
 }
 
 function findUnparsedStarredLines(msg) {

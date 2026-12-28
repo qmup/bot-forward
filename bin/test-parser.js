@@ -6,9 +6,11 @@ const {
   parseMessages,
   isKnownTeam,
   teamsMatch,
+  isCandidateStarredPickLine,
   findUnparsedStarredLines,
 } = require("../src/picks/parser");
 const { gradePick } = require("../src/picks/grader");
+const { formatGradedMessage } = require("../src/picks/job");
 const {
   findMatchForPick,
   normalizeApiFootballFixture,
@@ -238,7 +240,45 @@ function runGraderUnitTests() {
   assert.strictEqual(hullParsed.picks[0].pickType, "GOALS_UNDER");
   assert.deepStrictEqual(hullParsed.picks[0].matchTeams, ["Hull City", "Liverpool"]);
 
-  console.log("✅ Parser star-update, alias matching & API-Football fallback tests passed");
+  // Test ship (🛳️) rating picks, recap exclusion, upgrade, and formatted output
+  const shipParsed = parseMessage({
+    id: 90831,
+    date: "2026-12-27T19:24:49.000Z",
+    text: "✅Update 02h24: Arsenal có 3 điểm (🛳️)",
+  });
+  assert.strictEqual(shipParsed.picks.length, 1);
+  assert.strictEqual(shipParsed.picks[0].team, "Arsenal");
+  assert.strictEqual(shipParsed.picks[0].pickType, "WIN");
+  assert.strictEqual(shipParsed.picks[0].stars, "🛳️");
+  assert.strictEqual(
+    formatGradedMessage([
+      {
+        pick: shipParsed.picks[0],
+        match: { homeTeam: "Arsenal", awayTeam: "Brighton", homeGoals: 2, awayGoals: 1 },
+        grade: { outcome: "WIN" },
+      },
+    ]),
+    "+ Arsenal 2-1 Brighton (🛳️): ✅"
+  );
+  // Ship recap line must be ignored
+  const shipRecap = parseMessage({
+    id: 90832,
+    date: "2026-12-28T01:00:00.000Z",
+    text: "+ Arsenal (🛳️): ✅",
+  });
+  assert.strictEqual(shipRecap.picks.length, 0);
+  // Upgrade from star rating to ship
+  const shipUpgradeSeq = parseMessages([
+    { id: 1, date: "2026-12-27T18:00:00.000Z", text: "✅Update 01h00: Arsenal có 3 điểm (4⭐️)" },
+    { id: 2, date: "2026-12-27T19:00:00.000Z", text: "✅Update 02h00: Arsenal nâng cấp lên 🛳️" },
+  ]);
+  assert.strictEqual(shipUpgradeSeq.picks.length, 1);
+  assert.strictEqual(shipUpgradeSeq.picks[0].initialStars, 4);
+  assert.strictEqual(shipUpgradeSeq.picks[0].stars, "🛳️");
+  assert.strictEqual(isCandidateStarredPickLine("Mẫu câu lạ ABC (🛳️)"), true);
+  assert.strictEqual(isCandidateStarredPickLine("+ Arsenal (🛳️): ✅"), false);
+
+  console.log("✅ Parser star-update, alias matching, ship (🛳️) & API-Football fallback tests passed");
 }
 
 async function runFallbackCacheTests() {
