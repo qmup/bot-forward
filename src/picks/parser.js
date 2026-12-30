@@ -299,13 +299,13 @@ function parsePickLine(line, msg, headerInfo) {
       teamRaw = cleanedBefore.match(/^(.+?)\s+có\s+chiến\s+thắng\s+đậm$/i)[1].trim();
       pickType = "BIG_WIN";
     } else if (
-      /^(.+?)\s+(?:có\s+3\s+điểm|có\s+chiến\s+thắng|thắng\s+trong\s+90\s+phút|bảo\s+vệ\s+được\s+chiến\s+thắng)$/i.test(
+      /^(.+?)\s+(?:3\s+điểm|có\s+3\s+điểm|có\s+chiến\s+thắng|thắng\s+trong\s+90\s+phút|bảo\s+vệ\s+được\s+chiến\s+thắng)$/i.test(
         cleanedBefore
       )
     ) {
       teamRaw = cleanedBefore
         .match(
-          /^(.+?)\s+(?:có\s+3\s+điểm|có\s+chiến\s+thắng|thắng\s+trong\s+90\s+phút|bảo\s+vệ\s+được\s+chiến\s+thắng)$/i
+          /^(.+?)\s+(?:3\s+điểm|có\s+3\s+điểm|có\s+chiến\s+thắng|thắng\s+trong\s+90\s+phút|bảo\s+vệ\s+được\s+chiến\s+thắng)$/i
         )[1]
         .trim();
       pickType = "WIN";
