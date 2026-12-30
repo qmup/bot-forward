@@ -31,6 +31,7 @@ const TMP_DIR = path.join(ROOT_DIR, "tmp");
 const CONTEXT_PATH = path.join(TMP_DIR, "autofix-context.json");
 const PROMPT_PATH = path.join(TMP_DIR, "autofix-prompt.txt");
 const SUMMARY_PATH = path.join(TMP_DIR, "autofix-summary.json");
+const ROOT_SUMMARY_PATH = path.join(ROOT_DIR, "autofix-summary.json");
 
 const ALLOWED_FILES = new Set([
   "src/picks/parser.js",
@@ -347,28 +348,68 @@ function describeIssuesShort(issues) {
     .join("; ");
 }
 
-function buildGeminiPrompt() {
+function filterRelevantFixtures(issues, fixtures) {
+  if (!Array.isArray(fixtures) || fixtures.length <= 45) return fixtures || [];
+
+  const tokens = new Set();
+  for (const issue of issues || []) {
+    const raw = [
+      issue.message?.text || "",
+      issue.pick?.rawLine || "",
+      issue.pick?.team || "",
+      issue.pick?.teamRaw || "",
+      ...(issue.pick?.matchTeams || []),
+    ].join(" ");
+    for (const tok of raw.toLowerCase().split(/[^a-z0-9]+/)) {
+      if (tok.length >= 2) tokens.add(tok);
+    }
+  }
+
+  const scored = fixtures.map((f) => {
+    const hay = `${f.homeTeam || ""} ${f.awayTeam || ""} ${f.league || ""}`.toLowerCase();
+    let score = 0;
+    for (const tok of tokens) {
+      if (hay.includes(tok)) score += tok.length >= 4 ? 3 : 1;
+    }
+    return { f, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.filter((s) => s.score > 0).slice(0, 35).map((s) => s.f);
+  if (top.length >= 10) return top;
+  return [...top, ...scored.slice(0, 35 - top.length).map((s) => s.f)];
+}
+
+function buildGeminiPrompt(contextPayload) {
+  const compactContext = {
+    generatedAt: contextPayload.generatedAt,
+    apiFootballConfigured: contextPayload.apiFootballConfigured,
+    issues: contextPayload.issues,
+    relevantFixtures: filterRelevantFixtures(
+      contextPayload.issues,
+      contextPayload.availableFixtures
+    ),
+  };
+
   return [
     "You are maintaining the `bot-forward` football pick parser & livescore grader.",
-    "One or more starred (`⭐️`) Telegram picks have not produced a graded result 4+ hours after receipt.",
+    "One or more starred (`⭐️` / `🛳️`) Telegram picks have not produced a graded result 4+ hours after receipt.",
     "",
-    "1. Read `tmp/autofix-context.json` to inspect:",
-    "   - `issues`: the exact overdue unparsed starred messages (`UNPARSED_STARRED_MESSAGE`), unmatched picks (`UNMATCHED_PICK`), or stuck matches (`STUCK_MATCH_STATUS`).",
-    "   - `availableFixtures`: all fixtures currently returned by `fetchRecentMatches` + `fetchFallbackMatchesForPicks` around those dates.",
+    "IMPORTANT EFFICIENCY RULE (Free Tier 5 RPM limit): Be concise and minimize turns (aim for 2-4 total turns).",
+    "Do NOT read files inside `tmp/` (it is gitignored). All diagnostic context is already provided below.",
     "",
-    "2. Diagnose the root cause and fix it cleanly:",
-    "   - If `UNPARSED_STARRED_MESSAGE`: inspect `src/picks/parser.js` and support the new Vietnamese/English pick phrasing or team format without breaking existing rules.",
-    "   - If `UNMATCHED_PICK`: check `availableFixtures` first for the match under a different team spelling/accents/abbreviation and add lowercase alias -> canonical name in `src/picks/team-aliases.json` (never alias reserve/youth teams like II/B/U21 to first teams, and never alias distinct same-city clubs together).",
-    "   - If the match is missing from `availableFixtures` because ESPN's default `/scoreboard/header` omitted that league (note: `API_FOOTBALL_KEY` may not be configured), probe public ESPN league scoreboard endpoints such as `https://site.api.espn.com/apis/site/v2/sports/soccer/<leagueSlug>/scoreboard?dates=YYYYMMDD` (e.g. `eng.2`, `esp.2`, `ita.2`, `ger.2`, `fra.2`, `ned.1`, `por.1`, `tur.1`, `bel.1`, `sco.1`, `gre.1`, `aut.1`, `sui.1`, `den.1`, `nor.1`, `swe.1`, `pol.1`, `ksa.1`, `jpn.1`, `kor.1`, `aus.1`, `bra.1`, `arg.1`, `usa.1`, `mex.1`, `uefa.champions`, `uefa.europa`, `uefa.europa.conf`, `afc.champions`) and extend `src/picks/livescore.js` cleanly if found.",
-    "   - If `STUCK_MATCH_STATUS` or if the real-world fixture was genuinely postponed, cancelled, abandoned, or is an obscure match absent from all public APIs (NOT a code bug), DO NOT hardcode fake match scores; instead leave code untouched and mark `\"fixed\": false, \"unresolvable\": true` in `tmp/autofix-summary.json`.",
+    "=== DIAGNOSTIC CONTEXT (JSON) ===",
+    JSON.stringify(compactContext, null, 2),
+    "=== END CONTEXT ===",
     "",
-    "3. STRICT GUARDRAILS:",
-    "   - You may ONLY edit these files: `src/picks/parser.js`, `src/picks/team-aliases.json`, `src/picks/livescore.js`, `src/picks/grader.js`, `bin/test-parser.js`.",
-    "   - Add a regression test for the fixed case in `bin/test-parser.js`.",
-    "   - Run `npm run test:parser` and verify 100% of unit and benchmark tests pass.",
-    "   - Do NOT run git commit or git push.",
-    "",
-    "4. Always write `tmp/autofix-summary.json` with valid JSON:",
+    "Instructions:",
+    "1. Diagnose the root cause from the JSON above:",
+    "   - `UNPARSED_STARRED_MESSAGE`: inspect `src/picks/parser.js` and add clean support for the missed Vietnamese/English pick syntax without breaking existing patterns.",
+    "   - `UNMATCHED_PICK`: check `relevantFixtures` above for the match under a different spelling/abbreviation and add lowercase alias -> canonical name in `src/picks/team-aliases.json` (never alias reserve/youth teams like II/B/U21 to first teams, and never alias distinct same-city clubs together). Only if the league is absent from `relevantFixtures`, inspect `src/picks/livescore.js`.",
+    "   - If the match was genuinely postponed/cancelled/absent from all public APIs (NOT a code bug), leave code untouched and set `\"fixed\": false, \"unresolvable\": true`.",
+    "2. STRICT FILE ALLOWLIST: Only edit files within: `src/picks/parser.js`, `src/picks/team-aliases.json`, `src/picks/livescore.js`, `src/picks/grader.js`, `bin/test-parser.js`.",
+    "3. Add a regression test for the fixed case(s) in `bin/test-parser.js`, run `npm run test:parser` to verify 100% pass, and do NOT run `git commit` or `git push`.",
+    "4. Write `autofix-summary.json` in the repository root with valid JSON:",
     "{",
     '  "fixed": true,',
     '  "unresolvable": false,',
@@ -381,6 +422,7 @@ function buildGeminiPrompt() {
 async function runPrepare({ now = new Date(), dryRun = false } = {}) {
   fs.mkdirSync(TMP_DIR, { recursive: true });
   if (fs.existsSync(SUMMARY_PATH)) fs.rmSync(SUMMARY_PATH, { force: true });
+  if (fs.existsSync(ROOT_SUMMARY_PATH)) fs.rmSync(ROOT_SUMMARY_PATH, { force: true });
 
   await syncRecentSourceStarredMessages(now, { dryRun });
 
@@ -453,7 +495,7 @@ async function runPrepare({ now = new Date(), dryRun = false } = {}) {
   };
 
   fs.writeFileSync(CONTEXT_PATH, JSON.stringify(contextPayload, null, 2), "utf8");
-  fs.writeFileSync(PROMPT_PATH, buildGeminiPrompt(), "utf8");
+  fs.writeFileSync(PROMPT_PATH, buildGeminiPrompt(contextPayload), "utf8");
   writeGithubOutput("needs_fix", "true");
 
   return { needsFix: true, issues };
@@ -505,12 +547,14 @@ function clearPicksRequireCache() {
 }
 
 function readSummaryFile() {
-  try {
-    if (fs.existsSync(SUMMARY_PATH)) {
-      return JSON.parse(fs.readFileSync(SUMMARY_PATH, "utf8"));
+  for (const p of [ROOT_SUMMARY_PATH, SUMMARY_PATH]) {
+    try {
+      if (fs.existsSync(p)) {
+        return JSON.parse(fs.readFileSync(p, "utf8"));
+      }
+    } catch (err) {
+      console.warn(`Could not parse ${p}:`, err.message);
     }
-  } catch (err) {
-    console.warn("Could not parse tmp/autofix-summary.json:", err.message);
   }
   return null;
 }
