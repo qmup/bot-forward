@@ -994,6 +994,284 @@ function mergeStoreFiles(incomingPath) {
   );
 }
 
+function extractRelevantAliases(issues, fixtures) {
+  const aliases = require("../src/picks/team-aliases.json");
+  const tokens = new Set();
+  for (const issue of issues || []) {
+    const raw = [
+      issue.message?.text || "",
+      issue.pick?.rawLine || "",
+      issue.pick?.team || "",
+      issue.pick?.teamRaw || "",
+      ...(issue.pick?.matchTeams || []),
+    ].join(" ");
+    for (const tok of raw.toLowerCase().split(/[^a-z0-9]+/)) {
+      if (tok.length >= 2) tokens.add(tok);
+    }
+  }
+  for (const f of fixtures || []) {
+    for (const tok of `${f.homeTeam || ""} ${f.awayTeam || ""}`
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)) {
+      if (tok.length >= 4) tokens.add(tok);
+    }
+  }
+
+  const subset = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(aliases)) {
+    const hay = `${k} ${v}`.toLowerCase();
+    for (const tok of tokens) {
+      if (hay.includes(tok)) {
+        subset[k] = v;
+        count += 1;
+        break;
+      }
+    }
+    if (count >= 60) break;
+  }
+  return subset;
+}
+
+function buildCompactApiPrompt(contextPayload, retryError = null) {
+  const relevantFixtures = filterRelevantFixtures(
+    contextPayload.issues,
+    contextPayload.availableFixtures
+  ).slice(0, 25);
+  const relevantAliases = extractRelevantAliases(
+    contextPayload.issues,
+    relevantFixtures
+  );
+
+  const needsParser = (contextPayload.issues || []).some(
+    (i) => i.kind === "UNPARSED_STARRED_MESSAGE" || i.kind === "UNMATCHED_PICK"
+  );
+  const parserSource = needsParser
+    ? fs.readFileSync(path.join(ROOT_DIR, "src/picks/parser.js"), "utf8")
+    : "";
+
+  const parts = [
+    "You are fixing `bot-forward` (football pick parser & livescore grader). Return ONLY valid JSON matching the schema below.",
+    "",
+    "=== OVERDUE ISSUES ===",
+    JSON.stringify(contextPayload.issues, null, 2),
+    "",
+    "=== RELEVANT LIVE FIXTURES ===",
+    JSON.stringify(relevantFixtures, null, 2),
+    "",
+    "=== RELEVANT EXISTING TEAM ALIASES (subset of src/picks/team-aliases.json) ===",
+    JSON.stringify(relevantAliases, null, 2),
+  ];
+
+  if (parserSource) {
+    parts.push("", "=== FILE: src/picks/parser.js ===", parserSource);
+  }
+
+  if (retryError) {
+    parts.push(
+      "",
+      "=== PREVIOUS ATTEMPT FAILED npm run test:parser ===",
+      retryError.slice(-1500)
+    );
+  }
+
+  parts.push(
+    "",
+    "Rules:",
+    "1. For missing team abbreviations/spellings (e.g. 'bri' -> 'Brighton & Hove Albion'), put lowercase keys in `aliasesToAdd` (never alias reserve/youth teams like II/B/U21 or distinct same-city clubs).",
+    "2. For unparsed Vietnamese/English pick syntax (e.g. 'MC 3 điểm'), add an exact `{ file, target, replacement }` edit in `fileEdits` for `src/picks/parser.js` (make `target` verbatim from the file above, unique, and preserve all existing patterns).",
+    "3. Only edit files in: `src/picks/parser.js`, `src/picks/livescore.js`, `src/picks/grader.js`. Do NOT put `team-aliases.json` in `fileEdits` (use `aliasesToAdd` instead).",
+    "4. If the match was genuinely postponed/cancelled/absent from all APIs (not a code bug), set `fixed: false, unresolvable: true`.",
+    "",
+    "Return JSON schema:",
+    "{",
+    '  "fixed": true,',
+    '  "unresolvable": false,',
+    '  "commitMessage": "fix(picks): short English commit title",',
+    '  "summaryVi": "Tóm tắt ngắn gọn 1-2 câu tiếng Việt về nguyên nhân và cách đã sửa",',
+    '  "aliasesToAdd": { "lowercase_alias": "Canonical Team Name" },',
+    '  "fileEdits": [{ "file": "src/picks/parser.js", "target": "exact snippet", "replacement": "new snippet" }]',
+    "}"
+  );
+
+  return parts.join("\n");
+}
+
+async function callGeminiJsonApi(promptText) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
+
+  const models = [
+    process.env.GEMINI_MODEL || "",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+  ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+
+  let lastErr = null;
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    console.log(
+      `Calling Gemini REST API (${model}, prompt ~${Math.round(
+        promptText.length / 4
+      )} tokens)...`
+    );
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: promptText }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      console.warn(`Gemini API (${model}) failed: ${msg}`);
+      lastErr = new Error(`${model}: ${msg}`);
+      continue;
+    }
+
+    const rawText =
+      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") ||
+      "";
+    const cleaned = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "");
+
+    try {
+      return JSON.parse(cleaned);
+    } catch (err) {
+      console.warn(`Gemini API (${model}) returned invalid JSON:`, err.message);
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error("All Gemini models failed");
+}
+
+function applyGeminiPlan(plan) {
+  let appliedAny = false;
+
+  if (plan.aliasesToAdd && typeof plan.aliasesToAdd === "object") {
+    const entries = Object.entries(plan.aliasesToAdd).filter(
+      ([k, v]) => typeof k === "string" && typeof v === "string" && k.trim() && v.trim()
+    );
+    if (entries.length) {
+      const aliasesPath = path.join(ROOT_DIR, "src/picks/team-aliases.json");
+      const aliases = JSON.parse(fs.readFileSync(aliasesPath, "utf8"));
+      let addedCount = 0;
+      for (const [k, v] of entries) {
+        const key = k.trim().toLowerCase();
+        if (!aliases[key]) {
+          aliases[key] = v.trim();
+          addedCount += 1;
+        }
+      }
+      if (addedCount > 0) {
+        fs.writeFileSync(
+          aliasesPath,
+          JSON.stringify(aliases, null, 2) + "\n",
+          "utf8"
+        );
+        console.log(`Added ${addedCount} team alias(es) to src/picks/team-aliases.json`);
+        appliedAny = true;
+      }
+    }
+  }
+
+  if (Array.isArray(plan.fileEdits)) {
+    for (const edit of plan.fileEdits) {
+      if (!edit || !ALLOWED_FILES.has(edit.file) || edit.file === "src/picks/team-aliases.json") {
+        continue;
+      }
+      if (typeof edit.target !== "string" || typeof edit.replacement !== "string" || !edit.target) {
+        continue;
+      }
+      const absPath = path.join(ROOT_DIR, edit.file);
+      const current = fs.readFileSync(absPath, "utf8");
+      if (!current.includes(edit.target)) {
+        console.warn(`Target snippet not found in ${edit.file}; skipping edit.`);
+        continue;
+      }
+      const updated = current.replace(edit.target, edit.replacement);
+      if (updated !== current) {
+        fs.writeFileSync(absPath, updated, "utf8");
+        console.log(`Applied edit to ${edit.file}`);
+        appliedAny = true;
+      }
+    }
+  }
+
+  return appliedAny;
+}
+
+async function runApplyGemini() {
+  if (!fs.existsSync(CONTEXT_PATH)) {
+    console.log("No tmp/autofix-context.json found; skipping Gemini step.");
+    return;
+  }
+  const contextPayload = JSON.parse(fs.readFileSync(CONTEXT_PATH, "utf8"));
+
+  let retryError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const prompt = buildCompactApiPrompt(contextPayload, retryError);
+    const plan = await callGeminiJsonApi(prompt);
+
+    fs.writeFileSync(
+      ROOT_SUMMARY_PATH,
+      JSON.stringify(
+        {
+          fixed: Boolean(plan.fixed),
+          unresolvable: Boolean(plan.unresolvable),
+          commitMessage: plan.commitMessage || "fix(picks): auto-fix overdue pick",
+          summaryVi: plan.summaryVi || "",
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    if (!plan.fixed || plan.unresolvable) {
+      console.log("Gemini marked issues as unresolvable or no code fix needed.");
+      return;
+    }
+
+    const applied = applyGeminiPlan(plan);
+    if (!applied) {
+      console.warn("Gemini plan produced no applicable edits.");
+      return;
+    }
+
+    try {
+      execFileSync("npm", ["run", "test:parser"], {
+        cwd: ROOT_DIR,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      console.log(`Gemini fix passed npm run test:parser on attempt ${attempt}!`);
+      return;
+    } catch (err) {
+      retryError = String(err.stderr || err.stdout || err.message || "");
+      console.warn(`Attempt ${attempt} failed tests; reverting before retry.`);
+      runGit(["checkout", "HEAD", "--", ...[...ALLOWED_FILES]]);
+    }
+  }
+
+  throw new Error("Gemini fix failed test suite after 2 attempts");
+}
+
 async function main() {
   const mode = process.argv[2] || "prepare";
   const dryRun = process.argv.includes("--dry-run");
@@ -1001,6 +1279,11 @@ async function main() {
   if (mode === "prepare") {
     const res = await runPrepare({ dryRun });
     console.log("Autofix prepare done:", JSON.stringify({ needsFix: res.needsFix, count: res.issues.length }));
+    return;
+  }
+
+  if (mode === "apply-gemini") {
+    await runApplyGemini();
     return;
   }
 
@@ -1015,7 +1298,7 @@ async function main() {
     return;
   }
 
-  throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare", "finalize", or "merge-store")`);
+  throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare", "apply-gemini", "finalize", or "merge-store")`);
 }
 
 if (require.main === module) {

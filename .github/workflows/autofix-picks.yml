@@ -71,41 +71,14 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
         run: node bin/autofix.js prepare
 
-      - name: Run Gemini CLI auto-fix (least-privilege sandbox)
+      - name: Run Gemini API auto-fix (least-privilege single-shot)
         id: gemini
         if: steps.prepare.outputs.needs_fix == 'true'
         continue-on-error: true
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          GEMINI_CLI_TRUST_WORKSPACE: "true"
-        run: |
-          if [ -z "$GEMINI_API_KEY" ]; then
-            echo "::error::GEMINI_API_KEY secret is missing in GitHub Actions."
-            exit 1
-          fi
-          npm install -g @google/gemini-cli@latest
-          MODELS=()
-          if [ -n "$GEMINI_MODEL" ]; then
-            MODELS+=("$GEMINI_MODEL")
-          fi
-          MODELS+=("gemini-3.5-flash-lite" "")
-          PROMPT="$(cat tmp/autofix-prompt.txt)"
-          for M in "${MODELS[@]}"; do
-            if [ -n "$M" ]; then
-              echo "Trying Gemini CLI with model: $M"
-              if gemini --approval-mode=yolo --skip-trust -m "$M" -p "$PROMPT"; then
-                exit 0
-              fi
-            else
-              echo "Trying Gemini CLI with default model"
-              if gemini --approval-mode=yolo --skip-trust -p "$PROMPT"; then
-                exit 0
-              fi
-            fi
-            echo "Model ${M:-default} failed; trying next fallback..."
-          done
-          exit 1
+        run: node bin/autofix.js apply-gemini
 
       - name: Verify tests, auto-push deploy, retro-grade & notify Telegram
         id: finalize
