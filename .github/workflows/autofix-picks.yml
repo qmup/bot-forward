@@ -85,11 +85,27 @@ jobs:
             exit 1
           fi
           npm install -g @google/gemini-cli@latest
-          MODEL_ARG=()
+          MODELS=()
           if [ -n "$GEMINI_MODEL" ]; then
-            MODEL_ARG=(-m "$GEMINI_MODEL")
+            MODELS+=("$GEMINI_MODEL")
           fi
-          gemini --approval-mode=yolo --skip-trust "${MODEL_ARG[@]}" -p "$(cat tmp/autofix-prompt.txt)"
+          MODELS+=("gemini-2.5-flash" "gemini-2.5-flash-lite" "")
+          PROMPT="$(cat tmp/autofix-prompt.txt)"
+          for M in "${MODELS[@]}"; do
+            if [ -n "$M" ]; then
+              echo "Trying Gemini CLI with model: $M"
+              if gemini --approval-mode=yolo --skip-trust -m "$M" -p "$PROMPT"; then
+                exit 0
+              fi
+            else
+              echo "Trying Gemini CLI with default model"
+              if gemini --approval-mode=yolo --skip-trust -p "$PROMPT"; then
+                exit 0
+              fi
+            fi
+            echo "Model ${M:-default} failed; trying next fallback..."
+          done
+          exit 1
 
       - name: Verify tests, auto-push deploy, retro-grade & notify Telegram
         id: finalize
