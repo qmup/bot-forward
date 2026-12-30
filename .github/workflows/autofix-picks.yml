@@ -89,7 +89,7 @@ jobs:
           if [ -n "$GEMINI_MODEL" ]; then
             MODELS+=("$GEMINI_MODEL")
           fi
-          MODELS+=("gemini-2.5-flash" "gemini-2.5-flash-lite" "")
+          MODELS+=("gemini-3.5-flash-lite" "")
           PROMPT="$(cat tmp/autofix-prompt.txt)"
           for M in "${MODELS[@]}"; do
             if [ -n "$M" ]; then
