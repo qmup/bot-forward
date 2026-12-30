@@ -78,6 +78,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "::error::GEMINI_API_KEY secret is missing in GitHub Actions."
@@ -88,7 +89,7 @@ jobs:
           if [ -n "$GEMINI_MODEL" ]; then
             MODEL_ARG=(-m "$GEMINI_MODEL")
           fi
-          gemini --approval-mode=yolo "${MODEL_ARG[@]}" -p "$(cat tmp/autofix-prompt.txt)"
+          gemini --approval-mode=yolo --skip-trust "${MODEL_ARG[@]}" -p "$(cat tmp/autofix-prompt.txt)"
 
       - name: Verify tests, auto-push deploy, retro-grade & notify Telegram
         id: finalize
