@@ -1164,8 +1164,36 @@ async function callGeminiJsonApi(promptText) {
   throw lastErr || new Error("All Gemini models failed");
 }
 
+function replaceSnippetFlexible(content, target, replacement) {
+  if (content.includes(target)) {
+    return content.replace(target, replacement);
+  }
+  const contentLines = content.split(/\r?\n/);
+  const targetLines = target.split(/\r?\n/).map((l) => l.trim());
+  while (targetLines.length && !targetLines[0]) targetLines.shift();
+  while (targetLines.length && !targetLines[targetLines.length - 1]) targetLines.pop();
+  if (!targetLines.length) return null;
+
+  for (let i = 0; i <= contentLines.length - targetLines.length; i += 1) {
+    let ok = true;
+    for (let j = 0; j < targetLines.length; j += 1) {
+      if (contentLines[i + j].trim() !== targetLines[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const before = contentLines.slice(0, i);
+      const after = contentLines.slice(i + targetLines.length);
+      return [...before, replacement, ...after].join("\n");
+    }
+  }
+  return null;
+}
+
 function applyGeminiPlan(plan) {
   let appliedAny = false;
+  const failedEdits = [];
 
   if (plan.aliasesToAdd && typeof plan.aliasesToAdd === "object") {
     const entries = Object.entries(plan.aliasesToAdd).filter(
@@ -1204,11 +1232,12 @@ function applyGeminiPlan(plan) {
       }
       const absPath = path.join(ROOT_DIR, edit.file);
       const current = fs.readFileSync(absPath, "utf8");
-      if (!current.includes(edit.target)) {
+      const updated = replaceSnippetFlexible(current, edit.target, edit.replacement);
+      if (updated == null) {
         console.warn(`Target snippet not found in ${edit.file}; skipping edit.`);
+        failedEdits.push(edit.file);
         continue;
       }
-      const updated = current.replace(edit.target, edit.replacement);
       if (updated !== current) {
         fs.writeFileSync(absPath, updated, "utf8");
         console.log(`Applied edit to ${edit.file}`);
@@ -1217,7 +1246,7 @@ function applyGeminiPlan(plan) {
     }
   }
 
-  return appliedAny;
+  return { appliedAny, failedEdits };
 }
 
 async function runApplyGemini() {
@@ -1252,10 +1281,11 @@ async function runApplyGemini() {
       return;
     }
 
-    const applied = applyGeminiPlan(plan);
-    if (!applied) {
-      console.warn("Gemini plan produced no applicable edits.");
-      return;
+    const { appliedAny, failedEdits } = applyGeminiPlan(plan);
+    if (!appliedAny) {
+      retryError = `Previous fileEdits target snippets did not match ${failedEdits.join(", ") || "file"}; copy target lines verbatim from the provided file.`;
+      console.warn("Gemini plan produced no applicable edits; retrying.");
+      continue;
     }
 
     try {
