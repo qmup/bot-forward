@@ -502,8 +502,12 @@ async function runPrepare({ now = new Date(), dryRun = false } = {}) {
 }
 
 function enforceAllowedGitChanges() {
-  const raw = runGit(["status", "--porcelain", "-uall"]);
-  if (!raw) return [];
+  const raw = execFileSync("git", ["status", "--porcelain", "-uall"], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (!raw.trim()) return [];
 
   const changedAllowed = [];
   const lines = raw.split(/\r?\n/).filter(Boolean);
