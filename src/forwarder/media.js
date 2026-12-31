@@ -1,46 +1,44 @@
 const { Api } = require("telegram");
 
+const MIME_EXTENSIONS = Object.assign(Object.create(null), {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+  "video/x-matroska": ".mkv",
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/flac": ".flac",
+  "application/pdf": ".pdf",
+  "application/zip": ".zip",
+  "application/x-rar-compressed": ".rar",
+  "application/x-7z-compressed": ".7z",
+  "application/json": ".json",
+  "text/plain": ".txt",
+});
+
 function getText(msg) {
   return msg.message || msg.text || "";
 }
 
 function extensionFromMime(mimeType = "") {
-  const map = {
-    "image/jpeg": ".jpg",
-    "image/jpg": ".jpg",
-    "image/png": ".png",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-    "video/mp4": ".mp4",
-    "video/webm": ".webm",
-    "video/quicktime": ".mov",
-    "video/x-matroska": ".mkv",
-    "audio/mpeg": ".mp3",
-    "audio/mp4": ".m4a",
-    "audio/ogg": ".ogg",
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/flac": ".flac",
-    "application/pdf": ".pdf",
-    "application/zip": ".zip",
-    "application/x-rar-compressed": ".rar",
-    "application/x-7z-compressed": ".7z",
-    "application/json": ".json",
-    "text/plain": ".txt",
-  };
-
-  return map[mimeType] || ".bin";
+  return MIME_EXTENSIONS[mimeType] || ".bin";
 }
 
 function getDocumentFileName(document, msgId) {
   const attributes = document.attributes || [];
 
-  const filenameAttribute = attributes.find(
-    (attr) => attr instanceof Api.DocumentAttributeFilename
-  );
-
-  if (filenameAttribute?.fileName) {
-    return filenameAttribute.fileName;
+  for (const attr of attributes) {
+    if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
+      return attr.fileName;
+    }
   }
 
   return `file_${msgId}${extensionFromMime(document.mimeType)}`;
@@ -48,28 +46,37 @@ function getDocumentFileName(document, msgId) {
 
 function getDocumentInfo(document) {
   const attributes = document.attributes || [];
+  let isVideo = false;
+  let isVideoNote = false;
+  let supportsStreaming = false;
+  let isAudio = false;
+  let isVoice = false;
+  let isAnimated = false;
+  let isSticker = false;
 
-  const videoAttribute = attributes.find(
-    (attr) => attr instanceof Api.DocumentAttributeVideo
-  );
-  const audioAttribute = attributes.find(
-    (attr) => attr instanceof Api.DocumentAttributeAudio
-  );
-  const animatedAttribute = attributes.find(
-    (attr) => attr instanceof Api.DocumentAttributeAnimated
-  );
-  const stickerAttribute = attributes.find(
-    (attr) => attr instanceof Api.DocumentAttributeSticker
-  );
+  for (const attr of attributes) {
+    if (attr instanceof Api.DocumentAttributeVideo) {
+      isVideo = true;
+      if (attr.roundMessage) isVideoNote = true;
+      if (attr.supportsStreaming) supportsStreaming = true;
+    } else if (attr instanceof Api.DocumentAttributeAudio) {
+      isAudio = true;
+      if (attr.voice) isVoice = true;
+    } else if (attr instanceof Api.DocumentAttributeAnimated) {
+      isAnimated = true;
+    } else if (attr instanceof Api.DocumentAttributeSticker) {
+      isSticker = true;
+    }
+  }
 
   return {
-    isVideo: Boolean(videoAttribute),
-    isVideoNote: Boolean(videoAttribute?.roundMessage),
-    supportsStreaming: Boolean(videoAttribute?.supportsStreaming),
-    isAudio: Boolean(audioAttribute),
-    isVoice: Boolean(audioAttribute?.voice),
-    isAnimated: Boolean(animatedAttribute),
-    isSticker: Boolean(stickerAttribute),
+    isVideo,
+    isVideoNote,
+    supportsStreaming,
+    isAudio,
+    isVoice,
+    isAnimated,
+    isSticker,
   };
 }
 
@@ -102,7 +109,6 @@ module.exports = {
   getText,
   getDocumentSize,
   messageLink,
-  extensionFromMime,
   getDocumentFileName,
   getDocumentInfo,
   downloadMediaBuffer,

@@ -10,6 +10,7 @@ const {
 const DISPATCH_LOCK_KEY = "picks:autofix:dispatch-lock";
 const DISPATCH_COOLDOWN_SEC = 25 * 60;
 const STUCK_MATCH_DURATION_MS = 3.5 * 60 * 60 * 1000;
+const DISPATCH_TIMEOUT_MS = 15 * 1000;
 
 function findOverdueIssues({
   pending = [],
@@ -24,7 +25,7 @@ function findOverdueIssues({
 
   for (const msg of unparsed) {
     if (!msg || !msg.date) continue;
-    const ageMs = nowMs - new Date(msg.date).getTime();
+    const ageMs = nowMs - Date.parse(msg.date);
     if (!Number.isFinite(ageMs) || ageMs < overdueMs) continue;
 
     const key = `unparsed:${msg.id}`;
@@ -40,7 +41,7 @@ function findOverdueIssues({
 
   for (const pick of pending) {
     if (!pick || !pick.date) continue;
-    const ageMs = nowMs - new Date(pick.date).getTime();
+    const ageMs = nowMs - Date.parse(pick.date);
     if (!Number.isFinite(ageMs) || ageMs < overdueMs) continue;
 
     const key = `pick:${pick.dedupeKey}`;
@@ -58,11 +59,10 @@ function findOverdueIssues({
     }
 
     if (!match.completed || match.homeGoals == null || match.awayGoals == null) {
-      const matchStartMs = match.date ? new Date(match.date).getTime() : null;
-      const sinceKickoffMs =
-        matchStartMs != null && Number.isFinite(matchStartMs)
-          ? nowMs - matchStartMs
-          : ageMs;
+      const matchStartMs = match.date ? Date.parse(match.date) : NaN;
+      const sinceKickoffMs = Number.isFinite(matchStartMs)
+        ? nowMs - matchStartMs
+        : ageMs;
 
       // If fixture hasn't started yet or started < 3.5h ago, wait normally.
       if (sinceKickoffMs < STUCK_MATCH_DURATION_MS) {
@@ -112,6 +112,7 @@ async function triggerGithubAutofixDispatch(issues) {
         triggeredAt: new Date().toISOString(),
       },
     }),
+    signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -131,18 +132,20 @@ async function triggerGithubAutofixDispatch(issues) {
 async function checkAndDispatchOverdueAutofix({
   remainingPending = [],
   allMatches = [],
+  unparsed = null,
+  ledger = null,
   now = new Date(),
 } = {}) {
-  const [unparsed, ledger] = await Promise.all([
-    getUnparsedMessages(now),
-    loadAutofixLedger(now),
+  const [resolvedUnparsed, resolvedLedger] = await Promise.all([
+    unparsed != null ? unparsed : getUnparsedMessages(now),
+    ledger != null ? ledger : loadAutofixLedger(now),
   ]);
 
   const issues = findOverdueIssues({
     pending: remainingPending,
-    unparsed,
+    unparsed: resolvedUnparsed,
     matches: allMatches,
-    ledger,
+    ledger: resolvedLedger,
     now,
   });
 
@@ -165,8 +168,6 @@ async function checkAndDispatchOverdueAutofix({
 }
 
 module.exports = {
-  STUCK_MATCH_DURATION_MS,
   findOverdueIssues,
-  triggerGithubAutofixDispatch,
   checkAndDispatchOverdueAutofix,
 };

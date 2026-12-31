@@ -19,10 +19,11 @@ async function pollOnce() {
   const client = createClient({ connectionRetries: 3, autoReconnect: false });
 
   try {
-    await client.connect();
+    const [, [lastId, lastRunAt]] = await Promise.all([
+      client.connect(),
+      state.getNumbers([LAST_ID_KEY, LAST_RUN_KEY]),
+    ]);
 
-    const lastId = await state.getNumber(LAST_ID_KEY);
-    const lastRunAt = await state.getNumber(LAST_RUN_KEY);
     const isNewWindow =
       lastId == null ||
       lastRunAt == null ||
@@ -76,9 +77,12 @@ async function pollOnce() {
 
     return { mode: "poll", forwarded, failed, lastId: cursor };
   } finally {
-    await state.setNumber(LAST_RUN_KEY, startedAt);
-    await client.destroy();
-    await state.releaseLock(LOCK_KEY, lock);
+    await Promise.allSettled([
+      state
+        .setNumber(LAST_RUN_KEY, startedAt)
+        .finally(() => state.releaseLock(LOCK_KEY, lock)),
+      client.destroy(),
+    ]);
   }
 }
 

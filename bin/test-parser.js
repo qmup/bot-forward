@@ -1,7 +1,10 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
+const { Api } = require("telegram");
+const { CustomFile } = require("telegram/client/uploads");
 const {
+  normalizeTeam,
   parseMessage,
   parseMessages,
   isKnownTeam,
@@ -10,8 +13,9 @@ const {
   findUnparsedStarredLines,
 } = require("../src/picks/parser");
 const { gradePick } = require("../src/picks/grader");
-const { formatGradedMessage } = require("../src/picks/job");
+const { formatGradedMessage, runGradeJob } = require("../src/picks/job");
 const {
+  mergeMatchLists,
   findMatchForPick,
   normalizeApiFootballFixture,
   getFallbackDatesForPicks,
@@ -19,6 +23,17 @@ const {
 } = require("../src/picks/livescore");
 const { findOverdueIssues } = require("../src/picks/autofix");
 const { canAttemptAutofix } = require("../src/picks/store");
+const {
+  getDocumentFileName,
+  getDocumentInfo,
+} = require("../src/forwarder/media");
+const { handleMessage } = require("../src/forwarder/handler");
+const {
+  createMemoryReplyStore,
+  getReplyToSourceId,
+  resolveReplyToByTarget,
+} = require("../src/forwarder/reply-map");
+const { SOURCE_GROUP_ID, TARGETS } = require("../src/config");
 
 const STARRED_PATH = path.join(__dirname, "..", "tmp", "starred.json");
 const OUT_PATH = path.join(__dirname, "..", "tmp", "parsed-picks.json");
@@ -278,7 +293,424 @@ function runGraderUnitTests() {
   assert.strictEqual(isCandidateStarredPickLine("Mẫu câu lạ ABC (🛳️)"), true);
   assert.strictEqual(isCandidateStarredPickLine("+ Arsenal (🛳️): ✅"), false);
 
+  // Shorthand "team 3 điểm" and "bri" / "MC" aliases from live autofix commits
+  const shorthandParsed = parseMessage({
+    id: 90950,
+    date: "2026-12-30T19:00:00.000Z",
+    text: "✅Update 02h00:\n+ MC 3 điểm (2⭐️)\n+ Bri có điểm (1,5⭐️)",
+  });
+  assert.strictEqual(shorthandParsed.picks.length, 2);
+  assert.strictEqual(shorthandParsed.picks[0].team, "Manchester City");
+  assert.strictEqual(shorthandParsed.picks[0].pickType, "WIN");
+  assert.strictEqual(shorthandParsed.picks[1].team, "Brighton & Hove Albion");
+  assert.strictEqual(shorthandParsed.picks[1].pickType, "GET_POINT");
+
+  // Prototype-key safety & non-starred fast-exit checks
+  assert.strictEqual(normalizeTeam("constructor"), "constructor");
+  assert.strictEqual(isKnownTeam("toString"), false);
+  assert.strictEqual(teamsMatch("constructor", "toString"), false);
+  assert.strictEqual(teamsMatch("Willem II", "Willem II"), true);
+  assert.deepStrictEqual(
+    findUnparsedStarredLines({ id: 1, date: "2026-12-27T00:00:00Z", text: "Tin thường không có sao" }),
+    { picks: [], upgrades: [], unparsedLines: [] }
+  );
+
+  // Merge ESPN + football-data dedup & single-pass findMatchForPick tie-breaking
+  const mergedMatches = mergeMatchLists(
+    [
+      [
+        {
+          source: "espn",
+          id: "espn:1",
+          date: "2026-12-27T15:00:00Z",
+          completed: true,
+          homeTeam: "Athletic Club",
+          awayTeam: "Real Betis",
+          homeGoals: 2,
+          awayGoals: 1,
+          odds: { overUnder: 2.5 },
+        },
+        {
+          source: "espn",
+          id: "espn:2",
+          date: "2026-12-27T17:00:00Z",
+          completed: true,
+          homeTeam: "Custom NonCanon FC",
+          awayTeam: "Arsenal",
+          homeGoals: 0,
+          awayGoals: 3,
+        },
+      ],
+    ],
+    [
+      {
+        source: "football-data",
+        id: "fd:1",
+        date: "2026-12-27T15:00:00Z",
+        completed: true,
+        homeTeam: "Athletic Bilbao",
+        awayTeam: "Real Betis",
+        homeGoals: 2,
+        awayGoals: 1,
+      },
+      {
+        source: "football-data",
+        id: "fd:2",
+        date: "2026-12-27T17:00:00Z",
+        completed: true,
+        homeTeam: "Custom NonCanon",
+        awayTeam: "Arsenal FC",
+        homeGoals: 0,
+        awayGoals: 3,
+      },
+      {
+        source: "football-data",
+        id: "fd:3",
+        date: "2026-12-27T19:00:00Z",
+        completed: true,
+        homeTeam: "Liverpool",
+        awayTeam: "Chelsea",
+        homeGoals: 1,
+        awayGoals: 0,
+      },
+    ]
+  );
+  assert.deepStrictEqual(
+    mergedMatches.map((m) => m.id),
+    ["espn:1", "espn:2", "fd:3"],
+    "mergeMatchLists should deduplicate canonical and non-canonical matches while preserving ESPN"
+  );
+
+  const bestPickMatch = findMatchForPick(
+    { date: "2026-12-27T14:00:00Z", team: "Arsenal" },
+    [
+      { id: "m1", date: "2026-12-27T14:30:00Z", completed: false, homeTeam: "Arsenal", awayTeam: "Chelsea" },
+      { id: "m2", date: "2026-12-27T18:00:00Z", completed: true, homeTeam: "Arsenal", awayTeam: "Liverpool" },
+      { id: "m3", date: "2026-12-27T15:00:00Z", completed: true, homeTeam: "Arsenal", awayTeam: "Everton" },
+      { id: "m4", date: "2026-12-30T15:00:00Z", completed: true, homeTeam: "Arsenal", awayTeam: "Fulham" },
+    ]
+  );
+  assert.strictEqual(bestPickMatch?.id, "m3", "findMatchForPick should prefer closest completed match within 36h");
+
   console.log("✅ Parser star-update, alias matching, ship (🛳️) & API-Football fallback tests passed");
+}
+
+async function runForwarderAndJobUnitTests() {
+  // 1) Media single-pass document info & filename fallback
+  const doc = new Api.Document({
+    id: 1,
+    accessHash: 1,
+    fileReference: Buffer.alloc(0),
+    date: 0,
+    mimeType: "video/mp4",
+    size: 1024,
+    dcId: 1,
+    attributes: [
+      new Api.DocumentAttributeVideo({
+        duration: 10,
+        w: 1280,
+        h: 720,
+        supportsStreaming: true,
+      }),
+    ],
+  });
+  const docInfo = getDocumentInfo(doc);
+  assert.strictEqual(docInfo.isVideo, true);
+  assert.strictEqual(docInfo.supportsStreaming, true);
+  assert.strictEqual(docInfo.isAudio, false);
+  assert.strictEqual(getDocumentFileName(doc, 77), "file_77.mp4");
+
+  // 2) Handler uploads photo once and reuses uploaded media for remaining targets
+  if (TARGETS.length >= 2) {
+    const testReplyStore = createMemoryReplyStore();
+    const sendFileCalls = [];
+    const reusedMediaMarker = { reused: true };
+    const fakeClient = {
+      downloadMedia: async () => Buffer.from("fake-jpg-bytes"),
+      sendFile: async (target, opts) => {
+        sendFileCalls.push({ target, opts });
+        return { id: 100 + sendFileCalls.length, media: reusedMediaMarker };
+      },
+    };
+    const photoMsg = {
+      id: 555,
+      date: 1798300000,
+      message: "Ảnh bình thường không có sao",
+      media: new Api.MessageMediaPhoto({}),
+    };
+    await handleMessage(fakeClient, photoMsg, {
+      replyStore: testReplyStore,
+      lookupPicksStore: null,
+    });
+    assert.strictEqual(sendFileCalls.length, TARGETS.length);
+    assert(sendFileCalls[0].opts.file instanceof CustomFile, "First target should upload CustomFile");
+    assert.strictEqual(sendFileCalls[1].opts.file, reusedMediaMarker, "Subsequent targets should reuse uploaded media");
+
+    // Verify fallback to CustomFile if media reuse fails
+    let reuseFailedOnce = false;
+    const fallbackCalls = [];
+    const fallbackClient = {
+      downloadMedia: async () => Buffer.from("fake-jpg-bytes"),
+      sendFile: async (target, opts) => {
+        fallbackCalls.push({ target, isCustom: opts.file instanceof CustomFile, replyTo: opts.replyTo });
+        if (opts.file === reusedMediaMarker && !reuseFailedOnce) {
+          reuseFailedOnce = true;
+          throw new Error("FILE_REFERENCE_EXPIRED");
+        }
+        return { id: 200 + fallbackCalls.length, media: reusedMediaMarker };
+      },
+    };
+    await handleMessage(fallbackClient, photoMsg, {
+      replyStore: testReplyStore,
+      lookupPicksStore: null,
+    });
+    assert.strictEqual(reuseFailedOnce, true);
+    assert.strictEqual(fallbackCalls.filter((c) => c.isCustom).length, 2);
+
+    // 2b) Reply forwarding: text + photo replies preserve per-target replyTo IDs
+    const replyStore = createMemoryReplyStore();
+    const sentMessages = [];
+    const sentFiles = [];
+    let nextIdByTarget = {
+      [String(TARGETS[0])]: 5000,
+      [String(TARGETS[1])]: 9000,
+    };
+    const replyClient = {
+      downloadMedia: async () => Buffer.from("reply-photo"),
+      sendMessage: async (target, opts) => {
+        const key = String(target);
+        nextIdByTarget[key] += 1;
+        sentMessages.push({ target: key, opts, id: nextIdByTarget[key] });
+        return { id: nextIdByTarget[key] };
+      },
+      sendFile: async (target, opts) => {
+        const key = String(target);
+        nextIdByTarget[key] += 1;
+        sentFiles.push({ target: key, opts, id: nextIdByTarget[key] });
+        return { id: nextIdByTarget[key], media: reusedMediaMarker };
+      },
+    };
+
+    // Original message forwarded first
+    await handleMessage(
+      replyClient,
+      {
+        id: 8001,
+        date: 1798749010,
+        message: "Tin gốc để reply",
+      },
+      { replyStore, lookupPicksStore: null }
+    );
+
+    // Text reply to 8001
+    await handleMessage(
+      replyClient,
+      {
+        id: 8002,
+        date: 1798752000,
+        message: "Tin mới nhất đang reply tin gốc",
+        replyTo: new Api.MessageReplyHeader({ replyToMsgId: 8001 }),
+      },
+      { replyStore, lookupPicksStore: null }
+    );
+
+    const replyCallsForT0 = sentMessages.filter((c) => c.target === String(TARGETS[0]));
+    const replyCallsForT1 = sentMessages.filter((c) => c.target === String(TARGETS[1]));
+    assert.strictEqual(replyCallsForT0[1].opts.replyTo, 5001, "Target 0 text reply must point to target 0's forwarded ID");
+    assert.strictEqual(replyCallsForT1[1].opts.replyTo, 9001, "Target 1 text reply must point to target 1's forwarded ID");
+
+    // Photo reply to 8002 (reply chain!)
+    await handleMessage(
+      replyClient,
+      {
+        id: 8003,
+        date: 1798752100,
+        message: "Ảnh reply nối tiếp",
+        media: new Api.MessageMediaPhoto({}),
+        replyTo: new Api.MessageReplyHeader({ replyToMsgId: 8002 }),
+      },
+      { replyStore, lookupPicksStore: null }
+    );
+    assert.strictEqual(sentFiles[0].opts.replyTo, 5002, "Target 0 photo reply must preserve replyTo");
+    assert.strictEqual(sentFiles[1].opts.replyTo, 9002, "Target 1 reused-media photo reply must preserve replyTo");
+
+    // 2c) Pre-existing message fallback via Telegram history lookup (e.g. Bournemouth 2⭐️ forwarded before reply-map)
+    const legacyReplyStore = createMemoryReplyStore();
+    const bournemouthText = "✅Update 03h30: Bournemouth có 3 điểm (2⭐️)";
+    const legacySent = [];
+    const legacyClient = {
+      getMessages: async (entity, params) => {
+        if (String(entity) === String(SOURCE_GROUP_ID) && params?.ids) {
+          return [{ id: 7700, date: 1798749000, message: bournemouthText }];
+        }
+        if (String(entity) === String(TARGETS[0])) {
+          return [
+            { id: 3105, date: 1798749015, out: true, message: bournemouthText },
+            { id: 3100, date: 1798740000, out: true, message: "Tin khác" },
+          ];
+        }
+        if (String(entity) === String(TARGETS[1])) {
+          return [
+            { id: 6209, date: 1798749016, out: true, message: bournemouthText },
+          ];
+        }
+        return [];
+      },
+      sendMessage: async (target, opts) => {
+        legacySent.push({ target: String(target), replyTo: opts.replyTo, message: opts.message });
+        return { id: 9999 };
+      },
+    };
+
+    await handleMessage(
+      legacyClient,
+      {
+        id: 7715,
+        chatId: SOURCE_GROUP_ID,
+        date: 1798756000,
+        message: "Bournemouth thắng 2-0, ăn đủ 2⭐️ nhé anh em!",
+        replyTo: new Api.MessageReplyHeader({ replyToMsgId: 7700 }),
+      },
+      { replyStore: legacyReplyStore, lookupPicksStore: async () => ({}) }
+    );
+
+    assert.strictEqual(
+      legacySent.find((c) => c.target === String(TARGETS[0]))?.replyTo,
+      3105,
+      "Should resolve pre-deploy Bournemouth message in Target 0 via Telegram history"
+    );
+    assert.strictEqual(
+      legacySent.find((c) => c.target === String(TARGETS[1]))?.replyTo,
+      6209,
+      "Should resolve pre-deploy Bournemouth message in Target 1 via Telegram history"
+    );
+    assert.deepStrictEqual(await legacyReplyStore.get(7700), {
+      [String(TARGETS[0])]: 3105,
+      [String(TARGETS[1])]: 6209,
+    });
+
+    // 2d) Deleted reply target in one chat retries cleanly without replyTo
+    const deletedTargetStore = createMemoryReplyStore();
+    await deletedTargetStore.set(8800, {
+      [String(TARGETS[0])]: 4040,
+      [String(TARGETS[1])]: 7070,
+    });
+    const retryCalls = [];
+    const deletedReplyClient = {
+      sendMessage: async (target, opts) => {
+        retryCalls.push({ target: String(target), replyTo: opts.replyTo });
+        if (String(target) === String(TARGETS[0]) && opts.replyTo === 4040) {
+          throw new Error("400: MESSAGE_ID_INVALID");
+        }
+        return { id: 8888 };
+      },
+    };
+    await handleMessage(
+      deletedReplyClient,
+      {
+        id: 8801,
+        date: 1798757000,
+        message: "Reply khi tin cũ ở target 0 đã bị xoá",
+        replyTo: new Api.MessageReplyHeader({ replyToMsgId: 8800 }),
+      },
+      { replyStore: deletedTargetStore, lookupPicksStore: null }
+    );
+    assert.deepStrictEqual(
+      retryCalls.filter((c) => c.target === String(TARGETS[0])).map((c) => c.replyTo),
+      [4040, undefined],
+      "Deleted reply target should retry once without replyTo"
+    );
+    assert.deepStrictEqual(
+      retryCalls.filter((c) => c.target === String(TARGETS[1])).map((c) => c.replyTo),
+      [7070],
+      "Other target should keep its replyTo intact"
+    );
+
+    // 2e) Ignore forum topic non-reply and cross-chat external replies
+    assert.strictEqual(
+      getReplyToSourceId({
+        chatId: SOURCE_GROUP_ID,
+        replyTo: new Api.MessageReplyHeader({ forumTopic: true, replyToMsgId: 1 }),
+      }),
+      null
+    );
+    assert.strictEqual(
+      getReplyToSourceId({
+        chatId: SOURCE_GROUP_ID,
+        replyTo: new Api.MessageReplyHeader({
+          forumTopic: true,
+          replyToTopId: 1,
+          replyToMsgId: 42,
+        }),
+      }),
+      42
+    );
+    assert.strictEqual(
+      getReplyToSourceId({
+        chatId: SOURCE_GROUP_ID,
+        replyTo: new Api.MessageReplyHeader({
+          replyToMsgId: 99,
+          replyToPeerId: new Api.PeerChannel({ channelId: 123456789 }),
+        }),
+      }),
+      null
+    );
+
+    // 2f) Picks-store fallback resolves replyTo without hitting Telegram getMessages
+    const picksFallbackStore = createMemoryReplyStore();
+    const resolvedFromPicks = await resolveReplyToByTarget(
+      {},
+      {
+        id: 9901,
+        replyTo: new Api.MessageReplyHeader({ replyToMsgId: 9900 }),
+      },
+      {
+        replyStore: picksFallbackStore,
+        lookupPicksStore: async (id) =>
+          id === 9900
+            ? { [String(TARGETS[0])]: 1111, [String(TARGETS[1])]: 2222 }
+            : {},
+      }
+    );
+    assert.deepStrictEqual(resolvedFromPicks.replyToByTarget, {
+      [String(TARGETS[0])]: 1111,
+      [String(TARGETS[1])]: 2222,
+    });
+  }
+
+  // 3) runGradeJob reuses prefetchedMatches without live HTTP calls
+  const prefetchedRes = await runGradeJob({
+    now: new Date("2026-12-27T20:00:00Z"),
+    dryRun: true,
+    skipAutofixTrigger: true,
+    picksOverride: [
+      {
+        dedupeKey: "2026-12-27|arsenal|WIN|",
+        date: "2026-12-27T14:00:00Z",
+        team: "Arsenal",
+        pickType: "WIN",
+        stars: 2,
+        rawLine: "Arsenal có 3 điểm (2⭐️)",
+      },
+    ],
+    prefetchedMatches: [
+      {
+        source: "espn",
+        id: "espn:test1",
+        date: "2026-12-27T15:00:00Z",
+        completed: true,
+        homeTeam: "Arsenal",
+        awayTeam: "Everton",
+        homeGoals: 2,
+        awayGoals: 0,
+      },
+    ],
+    prefetchedDates: new Set(["2026-12-27"]),
+  });
+  assert.strictEqual(prefetchedRes.graded, 1);
+  assert.strictEqual(prefetchedRes.formattedText, "+ Arsenal 2-0 Everton (2⭐️): ✅");
+
+  console.log("✅ Forwarder media reuse & prefetched grading job tests passed");
 }
 
 async function runFallbackCacheTests() {
@@ -444,20 +876,12 @@ function runHistoricalBenchmark() {
   const data = JSON.parse(fs.readFileSync(STARRED_PATH, "utf8"));
   const { picks, upgrades, duplicatesRemoved } = parseMessages(data.messages);
 
-  // Find any lines with (X⭐) that were NOT recap and NOT parsed
-  const RATING_RE = /\(\s*([0-9]+(?:[.,][0-9]+)?)\s*[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰]\uFE0F?\s*\)/u;
-  const RECAP_RE = /^[+\-•👉]\s*(?:\d+\/\d+\s*:\s*)?.*\(\s*[0-9.,]+\s*⭐\uFE0F?\s*\)\s*[:：]/u;
+  // Find any candidate starred/ship lines that were NOT recap and NOT parsed
   const missed = [];
   for (const msg of data.messages) {
-    const res = parseMessage(msg);
-    const msgParsedLines = new Set(res.picks.map((p) => p.rawLine));
-    const lines = msg.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    for (const line of lines) {
-      if (!RATING_RE.test(line)) continue;
-      if (RECAP_RE.test(line)) continue;
-      if (!msgParsedLines.has(line)) {
-        missed.push({ id: msg.id, dateVn: msg.dateVn, line });
-      }
+    const res = findUnparsedStarredLines(msg);
+    for (const line of res.unparsedLines) {
+      missed.push({ id: msg.id, dateVn: msg.dateVn, line });
     }
   }
 
@@ -525,6 +949,7 @@ function runHistoricalBenchmark() {
 
 (async () => {
   runGraderUnitTests();
+  await runForwarderAndJobUnitTests();
   await runFallbackCacheTests();
   runAutofixDetectionTests();
   runHistoricalBenchmark();

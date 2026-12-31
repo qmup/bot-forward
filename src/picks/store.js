@@ -16,17 +16,17 @@ const AUTOFIX_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 function readLocalStore() {
   try {
-    if (fs.existsSync(LOCAL_STORE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(LOCAL_STORE_PATH, "utf8"));
-      return {
-        pending: Array.isArray(parsed.pending) ? parsed.pending : [],
-        graded: Array.isArray(parsed.graded) ? parsed.graded : [],
-        unparsed: Array.isArray(parsed.unparsed) ? parsed.unparsed : [],
-        autofix: parsed.autofix && typeof parsed.autofix === "object" ? parsed.autofix : {},
-      };
-    }
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_STORE_PATH, "utf8"));
+    return {
+      pending: Array.isArray(parsed.pending) ? parsed.pending : [],
+      graded: Array.isArray(parsed.graded) ? parsed.graded : [],
+      unparsed: Array.isArray(parsed.unparsed) ? parsed.unparsed : [],
+      autofix: parsed.autofix && typeof parsed.autofix === "object" ? parsed.autofix : {},
+    };
   } catch (err) {
-    console.warn("Failed to read local picks store:", err.message);
+    if (err.code !== "ENOENT") {
+      console.warn("Failed to read local picks store:", err.message);
+    }
   }
   return { pending: [], graded: [], unparsed: [], autofix: {} };
 }
@@ -43,10 +43,10 @@ function writeLocalStore(data) {
 
 async function loadState() {
   if (state.hasRedis()) {
-    const [pending, graded] = await Promise.all([
-      state.getJson(PENDING_KEY, []),
-      state.getJson(GRADED_KEY, []),
-    ]);
+    const [pending, graded] = await state.getJsons(
+      [PENDING_KEY, GRADED_KEY],
+      [[], []]
+    );
     return {
       pending: Array.isArray(pending) ? pending : [],
       graded: Array.isArray(graded) ? graded : [],
@@ -58,13 +58,21 @@ async function loadState() {
 async function saveState({ pending, graded }) {
   const trimmedGraded = graded.slice(-MAX_GRADED_HISTORY);
   if (state.hasRedis()) {
-    await Promise.all([
-      state.setJson(PENDING_KEY, pending),
-      state.setJson(GRADED_KEY, trimmedGraded),
+    await state.setJsonBatch([
+      [PENDING_KEY, pending],
+      [GRADED_KEY, trimmedGraded],
     ]);
     return;
   }
   writeLocalStore({ pending, graded: trimmedGraded });
+}
+
+async function savePendingPicks(pending) {
+  if (state.hasRedis()) {
+    await state.setJson(PENDING_KEY, pending);
+    return;
+  }
+  writeLocalStore({ pending });
 }
 
 function pickSignature(pick) {
@@ -76,18 +84,19 @@ function pickSignature(pick) {
   return `${subject.toLowerCase()}|${pick.pickType}|${lineVal}`;
 }
 
-function findMatchingPendingPick(pending, incomingPick) {
-  const byExactKey = pending.find((p) => p.dedupeKey === incomingPick.dedupeKey);
+function findMatchingPendingPick(pending, incomingPick, byDedupeKey) {
+  const byExactKey = byDedupeKey.get(incomingPick.dedupeKey);
   if (byExactKey) return byExactKey;
 
   const incomingSig = pickSignature(incomingPick);
-  const incomingTime = incomingPick.date ? new Date(incomingPick.date).getTime() : null;
+  const incomingTime = incomingPick.date ? Date.parse(incomingPick.date) : NaN;
+  const hasIncomingTime = Number.isFinite(incomingTime);
 
   for (let i = pending.length - 1; i >= 0; i -= 1) {
     const p = pending[i];
     if (pickSignature(p) !== incomingSig) continue;
-    if (incomingTime != null && p.date) {
-      const pTime = new Date(p.date).getTime();
+    if (hasIncomingTime && p.date) {
+      const pTime = Date.parse(p.date);
       if (Math.abs(incomingTime - pTime) > 24 * 60 * 60 * 1000) continue;
     }
     return p;
@@ -103,6 +112,10 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
 
   const store = await loadState();
   const gradedSet = new Set(store.graded);
+  const byDedupeKey = new Map();
+  for (const p of store.pending) {
+    if (p?.dedupeKey) byDedupeKey.set(p.dedupeKey, p);
+  }
 
   let added = 0;
   let upgraded = 0;
@@ -112,7 +125,7 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
       continue;
     }
 
-    const existing = findMatchingPendingPick(store.pending, pick);
+    const existing = findMatchingPendingPick(store.pending, pick, byDedupeKey);
     if (existing) {
       if (pick.stars != null && pick.stars !== existing.stars) {
         if (existing.initialStars == null) {
@@ -136,16 +149,17 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
     }
 
     store.pending.push(pick);
+    if (pick.dedupeKey) byDedupeKey.set(pick.dedupeKey, pick);
     added += 1;
   }
 
   for (const up of upgrades) {
     if (!up.team) continue;
-    const upTime = up.date ? new Date(up.date).getTime() : Date.now();
+    const upTime = up.date ? Date.parse(up.date) : Date.now();
     for (let i = store.pending.length - 1; i >= 0; i -= 1) {
       const p = store.pending[i];
       if (p.team !== up.team) continue;
-      const pTime = p.date ? new Date(p.date).getTime() : upTime;
+      const pTime = p.date ? Date.parse(p.date) : upTime;
       if (Math.abs(upTime - pTime) <= 24 * 60 * 60 * 1000) {
         if (p.initialStars == null) p.initialStars = p.stars;
         p.stars = up.stars;
@@ -156,26 +170,85 @@ async function recordParsedEvents({ picks = [], upgrades = [] }) {
   }
 
   if (added > 0 || upgraded > 0) {
-    await saveState(store);
+    await savePendingPicks(store.pending);
   }
 
   return { added, upgraded };
 }
 
-async function getPendingPicks(now = new Date()) {
-  const store = await loadState();
-  const nowMs = now.getTime();
-  const fresh = store.pending.filter(
-    (p) => !p.date || nowMs - new Date(p.date).getTime() <= STALE_PICK_MS
+function filterFreshItems(list, nowMs) {
+  return list.filter(
+    (item) => item && (!item.date || nowMs - Date.parse(item.date) <= STALE_PICK_MS)
   );
+}
 
-  if (fresh.length !== store.pending.length) {
-    const pruned = store.pending.length - fresh.length;
+async function getPendingPicks(now = new Date()) {
+  let rawPending;
+  if (state.hasRedis()) {
+    const val = await state.getJson(PENDING_KEY, []);
+    rawPending = Array.isArray(val) ? val : [];
+  } else {
+    rawPending = readLocalStore().pending;
+  }
+
+  const fresh = filterFreshItems(rawPending, now.getTime());
+
+  if (fresh.length !== rawPending.length) {
+    const pruned = rawPending.length - fresh.length;
     console.log(`Pruned ${pruned} stale pending pick(s) older than 48h.`);
-    await saveState({ pending: fresh, graded: store.graded });
+    await savePendingPicks(fresh);
   }
 
   return fresh;
+}
+
+async function loadGradingSnapshot(now = new Date()) {
+  const nowMs = now.getTime();
+  let rawPending;
+  let rawUnparsed;
+  let rawAutofix;
+
+  if (state.hasRedis()) {
+    const [p, u, a] = await state.getJsons(
+      [PENDING_KEY, UNPARSED_KEY, AUTOFIX_KEY],
+      [[], [], {}]
+    );
+    rawPending = Array.isArray(p) ? p : [];
+    rawUnparsed = Array.isArray(u) ? u : [];
+    rawAutofix = a && typeof a === "object" ? a : {};
+  } else {
+    const local = readLocalStore();
+    rawPending = local.pending;
+    rawUnparsed = local.unparsed;
+    rawAutofix = local.autofix;
+  }
+
+  const pending = filterFreshItems(rawPending, nowMs);
+  const unparsed = filterFreshItems(rawUnparsed, nowMs);
+  const autofix = pruneAutofixLedger(rawAutofix, nowMs);
+
+  const writes = [];
+  if (pending.length !== rawPending.length) {
+    const pruned = rawPending.length - pending.length;
+    console.log(`Pruned ${pruned} stale pending pick(s) older than 48h.`);
+    writes.push([PENDING_KEY, pending]);
+  }
+  if (unparsed.length !== rawUnparsed.length) {
+    writes.push([UNPARSED_KEY, unparsed.slice(-MAX_UNPARSED_HISTORY)]);
+  }
+
+  if (writes.length) {
+    if (state.hasRedis()) {
+      await state.setJsonBatch(writes);
+    } else {
+      writeLocalStore({
+        pending,
+        unparsed: unparsed.slice(-MAX_UNPARSED_HISTORY),
+      });
+    }
+  }
+
+  return { pending, unparsed, autofix };
 }
 
 async function markPicksGraded(gradedKeys, now = new Date()) {
@@ -186,7 +259,7 @@ async function markPicksGraded(gradedKeys, now = new Date()) {
   const remaining = store.pending.filter((p) => {
     if (doneSet.has(p.dedupeKey)) return false;
     // Drop stale picks older than 48h
-    if (p.date && nowMs - new Date(p.date).getTime() > STALE_PICK_MS) {
+    if (p.date && nowMs - Date.parse(p.date) > STALE_PICK_MS) {
       return false;
     }
     return true;
@@ -222,52 +295,60 @@ async function saveUnparsedRaw(list) {
   writeLocalStore({ unparsed: trimmed });
 }
 
-async function recordUnparsedMessage(entry, now = new Date()) {
-  if (!entry || entry.id == null || !entry.text) return { recorded: false };
-  const nowMs = now.getTime();
-  const list = (await loadUnparsedRaw()).filter(
-    (item) =>
-      item &&
-      (!item.date || nowMs - new Date(item.date).getTime() <= STALE_PICK_MS)
+async function recordUnparsedMessages(entries, now = new Date()) {
+  const validEntries = (entries || []).filter(
+    (entry) => entry && entry.id != null && entry.text
   );
+  if (!validEntries.length) return { recorded: false, added: 0 };
 
-  const existingIdx = list.findIndex((item) => item.id === entry.id);
-  const normalized = {
-    id: entry.id,
-    date: entry.date || now.toISOString(),
-    text: entry.text,
-    unparsedLines: Array.isArray(entry.unparsedLines) ? entry.unparsedLines : [],
-    forwardedMessageIds:
-      entry.forwardedMessageIds && typeof entry.forwardedMessageIds === "object"
-        ? { ...entry.forwardedMessageIds }
-        : {},
-  };
+  const nowMs = now.getTime();
+  const list = filterFreshItems(await loadUnparsedRaw(), nowMs);
+  const idxById = new Map();
+  for (let i = 0; i < list.length; i += 1) {
+    idxById.set(list[i].id, i);
+  }
 
-  if (existingIdx >= 0) {
-    list[existingIdx] = {
-      ...list[existingIdx],
-      ...normalized,
-      forwardedMessageIds: {
-        ...list[existingIdx].forwardedMessageIds,
-        ...normalized.forwardedMessageIds,
-      },
+  let added = 0;
+  for (const entry of validEntries) {
+    const normalized = {
+      id: entry.id,
+      date: entry.date || now.toISOString(),
+      text: entry.text,
+      unparsedLines: Array.isArray(entry.unparsedLines) ? entry.unparsedLines : [],
+      forwardedMessageIds:
+        entry.forwardedMessageIds && typeof entry.forwardedMessageIds === "object"
+          ? { ...entry.forwardedMessageIds }
+          : {},
     };
-  } else {
-    list.push(normalized);
+
+    const existingIdx = idxById.get(entry.id);
+    if (existingIdx != null) {
+      list[existingIdx] = {
+        ...list[existingIdx],
+        ...normalized,
+        forwardedMessageIds: {
+          ...list[existingIdx].forwardedMessageIds,
+          ...normalized.forwardedMessageIds,
+        },
+      };
+    } else {
+      idxById.set(entry.id, list.length);
+      list.push(normalized);
+      added += 1;
+    }
   }
 
   await saveUnparsedRaw(list);
-  return { recorded: true, total: list.length };
+  return { recorded: true, added, total: list.length };
+}
+
+async function recordUnparsedMessage(entry, now = new Date()) {
+  return recordUnparsedMessages([entry], now);
 }
 
 async function getUnparsedMessages(now = new Date()) {
   const list = await loadUnparsedRaw();
-  const nowMs = now.getTime();
-  const fresh = list.filter(
-    (item) =>
-      item &&
-      (!item.date || nowMs - new Date(item.date).getTime() <= STALE_PICK_MS)
-  );
+  const fresh = filterFreshItems(list, now.getTime());
 
   if (fresh.length !== list.length) {
     await saveUnparsedRaw(fresh);
@@ -275,17 +356,35 @@ async function getUnparsedMessages(now = new Date()) {
   return fresh;
 }
 
-async function promoteNewlyParsedMessages(now = new Date(), customFinder = null) {
-  const list = await getUnparsedMessages(now);
+function stringArraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function promoteNewlyParsedMessages(
+  now = new Date(),
+  customFinder = null,
+  preloadedUnparsed = null
+) {
+  const list = preloadedUnparsed ?? (await getUnparsedMessages(now));
   if (!list.length) {
-    return { promotedPicks: 0, promotedUpgrades: 0, remainingUnparsed: 0 };
+    return {
+      promotedPicks: 0,
+      promotedUpgrades: 0,
+      remainingUnparsed: 0,
+      unparsed: [],
+    };
   }
 
-  const finder =
-    customFinder || require("./parser").findUnparsedStarredLines;
+  const finder = customFinder || require("./parser").findUnparsedStarredLines;
 
-  let promotedPicks = 0;
-  let promotedUpgrades = 0;
+  const allPicks = [];
+  const allUpgrades = [];
   let changed = false;
   const remaining = [];
 
@@ -305,17 +404,13 @@ async function promoteNewlyParsedMessages(now = new Date(), customFinder = null)
           pick.forwardedMessageIds = { ...item.forwardedMessageIds };
         }
       }
-      const res = await recordParsedEvents(parsed);
-      promotedPicks += res.added;
-      promotedUpgrades += res.upgraded;
+      for (const p of parsed.picks) allPicks.push(p);
+      for (const u of parsed.upgrades) allUpgrades.push(u);
       changed = true;
     }
 
     if (parsed.unparsedLines.length > 0) {
-      if (
-        JSON.stringify(parsed.unparsedLines) !==
-        JSON.stringify(item.unparsedLines)
-      ) {
+      if (!stringArraysEqual(parsed.unparsedLines, item.unparsedLines)) {
         changed = true;
       }
       remaining.push({
@@ -325,6 +420,18 @@ async function promoteNewlyParsedMessages(now = new Date(), customFinder = null)
     } else {
       changed = true;
     }
+  }
+
+  let promotedPicks = 0;
+  let promotedUpgrades = 0;
+
+  if (allPicks.length || allUpgrades.length) {
+    const res = await recordParsedEvents({
+      picks: allPicks,
+      upgrades: allUpgrades,
+    });
+    promotedPicks = res.added;
+    promotedUpgrades = res.upgraded;
   }
 
   if (changed) {
@@ -341,6 +448,7 @@ async function promoteNewlyParsedMessages(now = new Date(), customFinder = null)
     promotedPicks,
     promotedUpgrades,
     remainingUnparsed: remaining.length,
+    unparsed: remaining,
   };
 }
 
@@ -354,7 +462,7 @@ function pruneAutofixLedger(ledger, nowMs) {
       cleaned[k] = v;
       continue;
     }
-    const ts = v.lastAttemptAt ? new Date(v.lastAttemptAt).getTime() : nowMs;
+    const ts = v.lastAttemptAt ? Date.parse(v.lastAttemptAt) : nowMs;
     if (!Number.isFinite(ts) || nowMs - ts <= AUTOFIX_RETENTION_MS) {
       cleaned[k] = v;
     }
@@ -392,7 +500,7 @@ function canAttemptAutofix(issueKey, ledger = {}, now = new Date()) {
     return false;
   }
   if (entry.lastAttemptAt) {
-    const elapsed = now.getTime() - new Date(entry.lastAttemptAt).getTime();
+    const elapsed = now.getTime() - Date.parse(entry.lastAttemptAt);
     if (Number.isFinite(elapsed) && elapsed < AUTOFIX_RETRY_COOLDOWN_MS) {
       return false;
     }
@@ -400,38 +508,78 @@ function canAttemptAutofix(issueKey, ledger = {}, now = new Date()) {
   return true;
 }
 
-async function recordAutofixAttempt(issueKey, patch = {}, now = new Date()) {
+async function recordAutofixAttempts(updates, now = new Date()) {
+  if (!updates || !updates.length) return {};
   const ledger = await loadAutofixLedger(now);
-  const prev = ledger[issueKey] || { attempts: 0 };
-  const nextAttempts =
-    patch.incrementAttempt === false
-      ? Number(prev.attempts || 0)
-      : Number(prev.attempts || 0) + 1;
+  const nowIso = now.toISOString();
 
-  const { incrementAttempt, ...restPatch } = patch;
-  ledger[issueKey] = {
-    ...prev,
-    ...restPatch,
-    attempts: nextAttempts,
-    lastAttemptAt: now.toISOString(),
-  };
+  for (const [issueKey, patch = {}] of updates) {
+    const prev = ledger[issueKey] || { attempts: 0 };
+    const nextAttempts =
+      patch.incrementAttempt === false
+        ? Number(prev.attempts || 0)
+        : Number(prev.attempts || 0) + 1;
+
+    const { incrementAttempt, ...restPatch } = patch;
+    ledger[issueKey] = {
+      ...prev,
+      ...restPatch,
+      attempts: nextAttempts,
+      lastAttemptAt: nowIso,
+    };
+  }
 
   await saveAutofixLedger(ledger, now);
-  return ledger[issueKey];
+  return ledger;
+}
+
+async function findForwardedMessageIdsBySourceId(sourceMsgId) {
+  const targetId = Number(sourceMsgId);
+  if (!Number.isFinite(targetId) || targetId <= 0) return {};
+
+  let pending = [];
+  let unparsed = [];
+
+  if (state.hasRedis()) {
+    const [p, u] = await state.getJsons([PENDING_KEY, UNPARSED_KEY], [[], []]);
+    pending = Array.isArray(p) ? p : [];
+    unparsed = Array.isArray(u) ? u : [];
+  } else {
+    const local = readLocalStore();
+    pending = local.pending;
+    unparsed = local.unparsed;
+  }
+
+  const merged = {};
+  for (const pick of pending) {
+    if (Number(pick?.messageId) === targetId && pick?.forwardedMessageIds) {
+      Object.assign(merged, pick.forwardedMessageIds);
+    }
+  }
+  for (const item of unparsed) {
+    if (Number(item?.id) === targetId && item?.forwardedMessageIds) {
+      Object.assign(merged, item.forwardedMessageIds);
+    }
+  }
+
+  return merged;
 }
 
 module.exports = {
   MAX_AUTOFIX_ATTEMPTS,
-  AUTOFIX_RETRY_COOLDOWN_MS,
   loadState,
+  savePendingPicks,
+  loadGradingSnapshot,
   recordParsedEvents,
   getPendingPicks,
   markPicksGraded,
   recordUnparsedMessage,
+  recordUnparsedMessages,
   getUnparsedMessages,
   promoteNewlyParsedMessages,
   loadAutofixLedger,
   saveAutofixLedger,
   canAttemptAutofix,
-  recordAutofixAttempt,
+  recordAutofixAttempts,
+  findForwardedMessageIdsBySourceId,
 };

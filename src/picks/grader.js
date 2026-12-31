@@ -1,4 +1,7 @@
-const { normalizeTeam, teamsMatch } = require("./parser");
+const { teamsMatch } = require("./parser");
+
+const MIN_GOALS_RE = /(?:tối\s+thiểu|ít\s+nhất)/i;
+const MAX_GOALS_RE = /(?:tối\s+đa|nhiều\s+nhất)/i;
 
 function gradeAsianLine(diff) {
   if (diff > 0.25) return "WIN";
@@ -94,7 +97,7 @@ function gradePick(pick, matchResult) {
       };
     }
 
-    if (/(?:tối\s+thiểu|ít\s+nhất)/i.test(pick.rawLine || "")) {
+    if (MIN_GOALS_RE.test(pick.rawLine || "")) {
       const won = goalsToCheck >= pick.goalLine;
       return {
         outcome: won ? "WIN" : "LOSS",
@@ -150,7 +153,7 @@ function gradePick(pick, matchResult) {
     }
 
     // "Tối đa N bàn" / "Nhiều nhất N bàn" -> <= N is WIN
-    if (/(?:tối\s+đa|nhiều\s+nhất)/i.test(pick.rawLine || "")) {
+    if (MAX_GOALS_RE.test(pick.rawLine || "")) {
       const won = goalsToCheck <= pick.goalLine;
       return {
         outcome: won ? "WIN" : "LOSS",
@@ -334,6 +337,5 @@ function gradePick(pick, matchResult) {
 }
 
 module.exports = {
-  gradeAsianLine,
   gradePick,
 };

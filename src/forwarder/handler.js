@@ -1,7 +1,10 @@
 const { Api } = require("telegram");
 const { CustomFile } = require("telegram/client/uploads");
 const { TARGETS } = require("../config");
-const { findUnparsedStarredLines } = require("../picks/parser");
+const {
+  HAS_RATING_SYMBOL_RE,
+  findUnparsedStarredLines,
+} = require("../picks/parser");
 const { recordParsedEvents, recordUnparsedMessage } = require("../picks/store");
 const {
   getText,
@@ -11,30 +14,175 @@ const {
   getDocumentInfo,
   downloadMediaBuffer,
 } = require("./media");
+const {
+  defaultReplyStore,
+  resolveReplyToByTarget,
+} = require("./reply-map");
 
-async function sendTextMessageToTargets(client, msg, linkPreview) {
-  const text = getText(msg);
+const UPLOAD_WORKERS = 4;
+
+function isReplyTargetError(err) {
+  const msg = String(err?.errorMessage || err?.message || err || "");
+  return /REPLY|MESSAGE_ID_INVALID/i.test(msg);
+}
+
+async function sendToAllTargets(sendFn, replyToByTarget = {}) {
   const sentIds = {};
+  if (!TARGETS.length) return sentIds;
 
-  if (!text) {
-    return sentIds;
-  }
-
-  for (const target of TARGETS) {
-    const sent = await client.sendMessage(target, {
-      message: text,
-      formattingEntities: msg.entities || undefined,
-      linkPreview,
-    });
-    if (sent?.id) sentIds[String(target)] = sent.id;
-  }
+  await Promise.all(
+    TARGETS.map(async (target) => {
+      const targetKey = String(target);
+      const replyTo = replyToByTarget?.[targetKey] || undefined;
+      let sent;
+      try {
+        sent = await sendFn(target, replyTo);
+      } catch (err) {
+        if (replyTo) {
+          console.warn(
+            `Reply to ${replyTo} in ${target} failed (${err?.message || err}), sending without replyTo`
+          );
+          sent = await sendFn(target, undefined);
+        } else {
+          throw err;
+        }
+      }
+      if (sent?.id) sentIds[targetKey] = sent.id;
+    })
+  );
 
   return sentIds;
 }
 
-async function sendPhotoToTargets(client, msg) {
-  const text = getText(msg);
+async function sendFileToTargets(
+  client,
+  fileName,
+  buffer,
+  options,
+  replyToByTarget = {}
+) {
   const sentIds = {};
+  if (!TARGETS.length) return sentIds;
+
+  const uploadDirect = async (target, replyTo) => {
+    const file = new CustomFile(fileName, buffer.length, "", buffer);
+    return client.sendFile(target, {
+      ...options,
+      file,
+      replyTo,
+      workers: UPLOAD_WORKERS,
+    });
+  };
+
+  const [firstTarget, ...restTargets] = TARGETS;
+  const firstKey = String(firstTarget);
+  const firstReplyTo = replyToByTarget?.[firstKey] || undefined;
+  let firstSent;
+  try {
+    firstSent = await uploadDirect(firstTarget, firstReplyTo);
+  } catch (err) {
+    if (firstReplyTo) {
+      console.warn(
+        `Reply to ${firstReplyTo} in ${firstTarget} failed (${err?.message || err}), sending without replyTo`
+      );
+      firstSent = await uploadDirect(firstTarget, undefined);
+    } else {
+      throw err;
+    }
+  }
+
+  if (firstSent?.id) {
+    sentIds[firstKey] = firstSent.id;
+  }
+
+  if (!restTargets.length) {
+    return sentIds;
+  }
+
+  const reusableMedia = firstSent?.media;
+  await Promise.all(
+    restTargets.map(async (target) => {
+      const targetKey = String(target);
+      let activeReplyTo = replyToByTarget?.[targetKey] || undefined;
+      let sent = null;
+
+      if (reusableMedia) {
+        try {
+          sent = await client.sendFile(target, {
+            ...options,
+            file: reusableMedia,
+            replyTo: activeReplyTo,
+          });
+        } catch (err) {
+          if (activeReplyTo && isReplyTargetError(err)) {
+            console.warn(
+              `Reply to ${activeReplyTo} in ${target} failed (${err?.message || err}), retrying without replyTo`
+            );
+            activeReplyTo = undefined;
+            try {
+              sent = await client.sendFile(target, {
+                ...options,
+                file: reusableMedia,
+              });
+            } catch (retryErr) {
+              console.warn(
+                `Reusing uploaded media for target ${target} failed (${retryErr?.message || retryErr}), uploading directly`
+              );
+            }
+          } else {
+            console.warn(
+              `Reusing uploaded media for target ${target} failed (${err?.message || err}), uploading directly`
+            );
+          }
+        }
+      }
+
+      if (!sent) {
+        try {
+          sent = await uploadDirect(target, activeReplyTo);
+        } catch (err) {
+          if (activeReplyTo) {
+            console.warn(
+              `Reply to ${activeReplyTo} in ${target} failed (${err?.message || err}), sending without replyTo`
+            );
+            sent = await uploadDirect(target, undefined);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (sent?.id) sentIds[targetKey] = sent.id;
+    })
+  );
+
+  return sentIds;
+}
+
+async function sendTextMessageToTargets(
+  client,
+  msg,
+  linkPreview,
+  replyToByTarget
+) {
+  const text = getText(msg);
+  if (!text) return {};
+
+  return sendToAllTargets(
+    (target, replyTo) =>
+      client.sendMessage(target, {
+        message: text,
+        formattingEntities: msg.entities || undefined,
+        linkPreview,
+        replyTo,
+      }),
+    replyToByTarget
+  );
+}
+
+async function sendPhotoToTargets(client, msg, replyToByTarget) {
+  if (!TARGETS.length) return {};
+  const text = getText(msg);
 
   console.log(`Downloading photo ${msg.id}...`);
 
@@ -43,40 +191,40 @@ async function sendPhotoToTargets(client, msg) {
 
   console.log(`Photo downloaded: ${fileName} - ${buffer.length} bytes`);
 
-  for (const target of TARGETS) {
-    const file = new CustomFile(fileName, buffer.length, "", buffer);
-
-    const sent = await client.sendFile(target, {
-      file,
+  return sendFileToTargets(
+    client,
+    fileName,
+    buffer,
+    {
       caption: text,
       formattingEntities: msg.entities || undefined,
       forceDocument: false,
-    });
-    if (sent?.id) sentIds[String(target)] = sent.id;
-  }
-
-  return sentIds;
+    },
+    replyToByTarget
+  );
 }
 
-async function sendOversizeNoticeToTargets(client, msg, size) {
+async function sendOversizeNoticeToTargets(client, msg, size, replyToByTarget) {
   const text = getText(msg);
-  const sentIds = {};
   const sizeMb = (size / 1024 / 1024).toFixed(1);
   const notice = `📎 File lớn (${sizeMb} MB), xem trong nhóm gốc: ${messageLink(msg.chatId, msg.id)}`;
+  const message = text ? `${text}\n\n${notice}` : notice;
+  const formattingEntities = text ? msg.entities || undefined : undefined;
 
-  for (const target of TARGETS) {
-    const sent = await client.sendMessage(target, {
-      message: text ? `${text}\n\n${notice}` : notice,
-      formattingEntities: text ? msg.entities || undefined : undefined,
-      linkPreview: false,
-    });
-    if (sent?.id) sentIds[String(target)] = sent.id;
-  }
-
-  return sentIds;
+  return sendToAllTargets(
+    (target, replyTo) =>
+      client.sendMessage(target, {
+        message,
+        formattingEntities,
+        linkPreview: false,
+        replyTo,
+      }),
+    replyToByTarget
+  );
 }
 
-async function sendDocumentToTargets(client, msg, maxFileBytes) {
+async function sendDocumentToTargets(client, msg, maxFileBytes, replyToByTarget) {
+  if (!TARGETS.length) return {};
   const text = getText(msg);
   const document = msg.media.document;
 
@@ -88,7 +236,7 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
 
   if (size > maxFileBytes) {
     console.log(`Document ${msg.id} is ${size} bytes, sending link instead`);
-    return sendOversizeNoticeToTargets(client, msg, size);
+    return sendOversizeNoticeToTargets(client, msg, size, replyToByTarget);
   }
 
   const info = getDocumentInfo(document);
@@ -110,13 +258,11 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
   const shouldForceDocument =
     !info.isVideo && !info.isAudio && !info.isAnimated && !info.isSticker;
 
-  const sentIds = {};
-
-  for (const target of TARGETS) {
-    const file = new CustomFile(fileName, buffer.length, "", buffer);
-
-    const sent = await client.sendFile(target, {
-      file,
+  return sendFileToTargets(
+    client,
+    fileName,
+    buffer,
+    {
       caption: text,
       formattingEntities: msg.entities || undefined,
       forceDocument: shouldForceDocument,
@@ -126,26 +272,24 @@ async function sendDocumentToTargets(client, msg, maxFileBytes) {
       supportsStreaming:
         info.isVideo &&
         (info.supportsStreaming || document.mimeType === "video/mp4"),
-    });
-    if (sent?.id) sentIds[String(target)] = sent.id;
-  }
-
-  return sentIds;
+    },
+    replyToByTarget
+  );
 }
 
-async function sendOtherMediaToTargets(client, msg) {
-  const sentIds = {};
-  for (const target of TARGETS) {
-    const sent = await client.sendMessage(target, {
-      message: msg,
-    });
-    if (sent?.id) sentIds[String(target)] = sent.id;
-  }
-  return sentIds;
+async function sendOtherMediaToTargets(client, msg, replyToByTarget) {
+  return sendToAllTargets(
+    (target, replyTo) =>
+      client.sendMessage(target, {
+        message: msg,
+        replyTo,
+      }),
+    replyToByTarget
+  );
 }
 
 async function capturePicksFromMessage(msg, text, forwardedMessageIds = {}) {
-  if (!text) return;
+  if (!text || !HAS_RATING_SYMBOL_RE.test(text)) return;
   try {
     const dateIso = msg.date
       ? new Date(msg.date * 1000).toISOString()
@@ -155,35 +299,54 @@ async function capturePicksFromMessage(msg, text, forwardedMessageIds = {}) {
       date: dateIso,
       text,
     });
+
+    const tasks = [];
     if (parsed.picks.length || parsed.upgrades.length) {
       if (Object.keys(forwardedMessageIds).length) {
         for (const pick of parsed.picks) {
           pick.forwardedMessageIds = { ...forwardedMessageIds };
         }
       }
-      const res = await recordParsedEvents(parsed);
-      console.log(
-        `Captured picks from msg ${msg.id}: +${res.added} pick(s), ${res.upgraded} upgrade(s)`
+      tasks.push(
+        recordParsedEvents(parsed).then((res) => {
+          console.log(
+            `Captured picks from msg ${msg.id}: +${res.added} pick(s), ${res.upgraded} upgrade(s)`
+          );
+        })
       );
     }
     if (parsed.unparsedLines.length) {
-      await recordUnparsedMessage({
-        id: msg.id,
-        date: dateIso,
-        text,
-        unparsedLines: parsed.unparsedLines,
-        forwardedMessageIds: { ...forwardedMessageIds },
-      });
-      console.log(
-        `Recorded ${parsed.unparsedLines.length} unparsed starred line(s) from msg ${msg.id}`
+      tasks.push(
+        recordUnparsedMessage({
+          id: msg.id,
+          date: dateIso,
+          text,
+          unparsedLines: parsed.unparsedLines,
+          forwardedMessageIds: { ...forwardedMessageIds },
+        }).then(() => {
+          console.log(
+            `Recorded ${parsed.unparsedLines.length} unparsed starred line(s) from msg ${msg.id}`
+          );
+        })
       );
+    }
+    if (tasks.length) {
+      await Promise.all(tasks);
     }
   } catch (err) {
     console.error(`Pick capture failed for msg ${msg.id}:`, err?.message || err);
   }
 }
 
-async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
+async function handleMessage(
+  client,
+  msg,
+  {
+    maxFileBytes = Infinity,
+    replyStore = defaultReplyStore,
+    lookupPicksStore,
+  } = {}
+) {
   if (!msg) return;
 
   const text = getText(msg);
@@ -193,37 +356,73 @@ async function handleMessage(client, msg, { maxFileBytes = Infinity } = {}) {
   console.log({
     text: text.length > 100 ? `${text.substring(0, 100)}...` : text,
     media: msg.media?.className || msg.media?.constructor?.name || null,
+    replyToMsgId: msg.replyTo?.replyToMsgId ?? msg.replyToMsgId ?? null,
   });
+
+  if (!msg.media && !text) {
+    console.log("Empty text message, skipped");
+    return;
+  }
+
+  const { sourceReplyId, replyToByTarget } = await resolveReplyToByTarget(
+    client,
+    msg,
+    {
+      replyStore,
+      ...(lookupPicksStore !== undefined ? { lookupPicksStore } : {}),
+    }
+  );
+
+  if (sourceReplyId) {
+    console.log(
+      `Resolved reply target(s) for source msg ${sourceReplyId}:`,
+      replyToByTarget
+    );
+  }
 
   let sentIds = {};
 
   if (!msg.media) {
-    if (!text) {
-      console.log("Empty text message, skipped");
-      return;
-    }
-
-    sentIds = await sendTextMessageToTargets(client, msg, false);
+    sentIds = await sendTextMessageToTargets(
+      client,
+      msg,
+      false,
+      replyToByTarget
+    );
     console.log(`Forwarded text message ${msg.id}`);
   } else if (msg.media instanceof Api.MessageMediaWebPage) {
-    sentIds = await sendTextMessageToTargets(client, msg, true);
+    sentIds = await sendTextMessageToTargets(
+      client,
+      msg,
+      true,
+      replyToByTarget
+    );
     console.log(`Forwarded web preview message ${msg.id}`);
   } else if (msg.media instanceof Api.MessageMediaPhoto) {
-    sentIds = await sendPhotoToTargets(client, msg);
+    sentIds = await sendPhotoToTargets(client, msg, replyToByTarget);
     console.log(`Forwarded photo ${msg.id}`);
   } else if (msg.media instanceof Api.MessageMediaDocument) {
-    sentIds = await sendDocumentToTargets(client, msg, maxFileBytes);
+    sentIds = await sendDocumentToTargets(
+      client,
+      msg,
+      maxFileBytes,
+      replyToByTarget
+    );
     console.log(`Forwarded document/media ${msg.id}`);
   } else {
     console.log(
       `Other media type: ${msg.media.className || msg.media.constructor?.name}`
     );
 
-    sentIds = await sendOtherMediaToTargets(client, msg);
+    sentIds = await sendOtherMediaToTargets(client, msg, replyToByTarget);
     console.log(`Forwarded other media ${msg.id}`);
   }
 
-  await capturePicksFromMessage(msg, text, sentIds);
+  const postTasks = [capturePicksFromMessage(msg, text, sentIds)];
+  if (msg.id && replyStore && Object.keys(sentIds).length > 0) {
+    postTasks.push(replyStore.set(msg.id, sentIds));
+  }
+  await Promise.all(postTasks);
 }
 
 module.exports = { handleMessage };

@@ -7,11 +7,14 @@ const {
   findMatchForPick,
 } = require("./livescore");
 const {
+  loadGradingSnapshot,
   getPendingPicks,
   markPicksGraded,
   promoteNewlyParsedMessages,
 } = require("./store");
 const { checkAndDispatchOverdueAutofix } = require("./autofix");
+
+const FC_SUFFIX_RE = /\s+FC$/i;
 
 const OUTCOME_BADGE = {
   WIN: "✅",
@@ -28,7 +31,7 @@ function formatStars(stars) {
 }
 
 function shortDisplayTeam(name) {
-  return String(name || "").replace(/\s+FC$/i, "").trim();
+  return String(name || "").replace(FC_SUFFIX_RE, "").trim();
 }
 
 function formatGradedMessage(gradedItems) {
@@ -43,17 +46,71 @@ function formatGradedMessage(gradedItems) {
     .join("\n");
 }
 
+async function sendGradedToTarget(client, target, gradedItems) {
+  const targetKey = String(target);
+  const byReply = new Map();
+
+  for (const item of gradedItems) {
+    const replyTo = item.pick.forwardedMessageIds?.[targetKey] || null;
+    const bucketKey = replyTo ?? "none";
+    let bucket = byReply.get(bucketKey);
+    if (!bucket) {
+      bucket = { replyTo, items: [] };
+      byReply.set(bucketKey, bucket);
+    }
+    bucket.items.push(item);
+  }
+
+  for (const { replyTo, items } of byReply.values()) {
+    const msgText = formatGradedMessage(items);
+    try {
+      await client.sendMessage(target, {
+        message: msgText,
+        replyTo: replyTo || undefined,
+      });
+    } catch (err) {
+      if (replyTo) {
+        console.warn(
+          `Reply to ${replyTo} in ${target} failed (${err?.message || err}), sending without replyTo`
+        );
+        await client.sendMessage(target, { message: msgText });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  console.log(`Sent graded picks to ${target}`);
+}
+
 async function runGradeJob({
   now = new Date(),
   dryRun = false,
   picksOverride = null,
   skipAutofixTrigger = false,
+  prefetchedMatches = null,
+  prefetchedDates = null,
 } = {}) {
-  if (!picksOverride && !dryRun) {
-    await promoteNewlyParsedMessages(now);
-  }
+  let pending;
+  let unparsed = null;
+  let autofixLedger = null;
 
-  const pending = picksOverride ?? (await getPendingPicks(now));
+  if (picksOverride) {
+    pending = picksOverride;
+  } else {
+    const snapshot = await loadGradingSnapshot(now);
+    pending = snapshot.pending;
+    unparsed = snapshot.unparsed;
+    autofixLedger = snapshot.autofix;
+
+    if (!dryRun && unparsed.length > 0) {
+      const promoted = await promoteNewlyParsedMessages(now, null, unparsed);
+      unparsed = promoted.unparsed;
+      if (promoted.promotedPicks > 0 || promoted.promotedUpgrades > 0) {
+        pending = await getPendingPicks(now);
+      }
+    }
+  }
 
   if (!pending.length) {
     console.log("No pending starred picks to grade.");
@@ -62,16 +119,39 @@ async function runGradeJob({
       autofix = await checkAndDispatchOverdueAutofix({
         remainingPending: [],
         allMatches: [],
+        unparsed,
+        ledger: autofixLedger,
         now,
       });
     }
-    return { pending: 0, graded: 0, sent: false, autofix };
+    return {
+      pending: 0,
+      graded: 0,
+      sent: false,
+      autofix,
+      remainingPending: [],
+      unparsed: unparsed || [],
+      autofixLedger: autofixLedger || {},
+      allMatches: [],
+    };
   }
 
   console.log(`Checking ${pending.length} pending pick(s)...`);
+
+  let matches;
   const extraDates = pending.map((p) => p.date).filter(Boolean);
-  const matches = await fetchRecentMatches(now, extraDates);
-  console.log(`Fetched ${matches.length} recent match(es) from ESPN + football-data.`);
+  const canReusePrefetched =
+    Array.isArray(prefetchedMatches) &&
+    prefetchedMatches.length > 0 &&
+    (!prefetchedDates ||
+      extraDates.every((d) => prefetchedDates.has(String(d).slice(0, 10))));
+
+  if (canReusePrefetched) {
+    matches = prefetchedMatches;
+  } else {
+    matches = await fetchRecentMatches(now, extraDates);
+    console.log(`Fetched ${matches.length} recent match(es) from ESPN + football-data.`);
+  }
 
   const gradedItems = [];
   const unmatchedPicks = [];
@@ -105,7 +185,9 @@ async function runGradeJob({
     }
   }
 
-  const allMatches = [...matches, ...fallbackMatches];
+  const allMatches = fallbackMatches.length
+    ? [...matches, ...fallbackMatches]
+    : matches;
 
   if (!gradedItems.length) {
     console.log("No pending picks have finished yet.");
@@ -114,14 +196,29 @@ async function runGradeJob({
       autofix = await checkAndDispatchOverdueAutofix({
         remainingPending: pending,
         allMatches,
+        unparsed,
+        ledger: autofixLedger,
         now,
       });
     }
-    return { pending: pending.length, graded: 0, sent: false, autofix };
+    return {
+      pending: pending.length,
+      graded: 0,
+      sent: false,
+      autofix,
+      remainingPending: pending,
+      unparsed: unparsed || [],
+      autofixLedger: autofixLedger || {},
+      allMatches,
+    };
   }
 
   const text = formatGradedMessage(gradedItems);
   console.log("\n" + text + "\n");
+
+  const gradedKeySet = new Set(gradedItems.map((i) => i.pick.dedupeKey));
+  const remainingPending = pending.filter((p) => !gradedKeySet.has(p.dedupeKey));
+  let autofix = null;
 
   if (!dryRun) {
     const client = createClient({
@@ -132,61 +229,35 @@ async function runGradeJob({
     await client.connect();
 
     try {
-      for (const target of config.TARGETS) {
-        const targetKey = String(target);
-        const byReply = new Map();
-
-        for (const item of gradedItems) {
-          const replyTo = item.pick.forwardedMessageIds?.[targetKey] || null;
-          const bucketKey = replyTo ?? "none";
-          if (!byReply.has(bucketKey)) {
-            byReply.set(bucketKey, { replyTo, items: [] });
-          }
-          byReply.get(bucketKey).items.push(item);
-        }
-
-        for (const { replyTo, items } of byReply.values()) {
-          const msgText = formatGradedMessage(items);
-          try {
-            await client.sendMessage(target, {
-              message: msgText,
-              replyTo: replyTo || undefined,
-            });
-          } catch (err) {
-            if (replyTo) {
-              console.warn(
-                `Reply to ${replyTo} in ${target} failed (${err?.message || err}), sending without replyTo`
-              );
-              await client.sendMessage(target, { message: msgText });
-            } else {
-              throw err;
-            }
-          }
-        }
-
-        console.log(`Sent graded picks to ${target}`);
-      }
+      await Promise.all(
+        config.TARGETS.map((target) =>
+          sendGradedToTarget(client, target, gradedItems)
+        )
+      );
     } finally {
       await client.destroy();
     }
 
+    const postTasks = [];
     if (!picksOverride) {
-      await markPicksGraded(
-        gradedItems.map((item) => item.pick.dedupeKey),
-        now
+      postTasks.push(markPicksGraded([...gradedKeySet], now));
+    }
+    if (!picksOverride && !skipAutofixTrigger) {
+      postTasks.push(
+        checkAndDispatchOverdueAutofix({
+          remainingPending,
+          allMatches,
+          unparsed,
+          ledger: autofixLedger,
+          now,
+        }).then((res) => {
+          autofix = res;
+        })
       );
     }
-  }
-
-  let autofix = null;
-  if (!dryRun && !picksOverride && !skipAutofixTrigger) {
-    const gradedKeySet = new Set(gradedItems.map((i) => i.pick.dedupeKey));
-    const remainingPending = pending.filter((p) => !gradedKeySet.has(p.dedupeKey));
-    autofix = await checkAndDispatchOverdueAutofix({
-      remainingPending,
-      allMatches,
-      now,
-    });
+    if (postTasks.length) {
+      await Promise.all(postTasks);
+    }
   }
 
   return {
@@ -195,6 +266,10 @@ async function runGradeJob({
     sent: !dryRun,
     formattedText: text,
     autofix,
+    remainingPending: dryRun ? pending : remainingPending,
+    unparsed: unparsed || [],
+    autofixLedger: autofixLedger || {},
+    allMatches,
     items: gradedItems.map((i) => ({
       pick: i.pick.rawLine,
       match: `${i.match.homeTeam} ${i.match.homeGoals}-${i.match.awayGoals} ${i.match.awayTeam}`,

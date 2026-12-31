@@ -3,8 +3,18 @@ const path = require("path");
 const config = require("../src/config");
 const { createClient } = require("../src/telegram");
 const { getText } = require("../src/forwarder/media");
+const { HAS_RATING_SYMBOL_RE } = require("../src/picks/parser");
 
-const STAR_REGEX = /[⭐🌟★☆✦✧✨✴✳✪✫✬✭✮✯✰🛳🚢⛵🛥]/u;
+const VN_DATE_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  timeZone: config.TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
 
 function parseArgs(argv) {
   const args = {
@@ -42,16 +52,7 @@ function parseArgs(argv) {
 
 function formatVnDateTime(unixSeconds) {
   if (!unixSeconds) return null;
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.TIMEZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(new Date(unixSeconds * 1000));
+  return VN_DATE_FORMATTER.format(new Date(unixSeconds * 1000));
 }
 
 async function run() {
@@ -105,7 +106,7 @@ async function run() {
         replyToMsgId: msg.replyTo?.replyToMsgId ?? null,
         groupedId: msg.groupedId ? String(msg.groupedId) : null,
         text,
-        hasStar: STAR_REGEX.test(text),
+        hasStar: HAS_RATING_SYMBOL_RE.test(text),
         mediaType: msg.media?.className || null,
       });
 
@@ -119,16 +120,20 @@ async function run() {
 
   messages.reverse();
 
-  const byId = new Map(messages.map((m) => [m.id, m]));
-  const starred = messages
-    .filter((m) => m.hasStar)
-    .map((m) => ({
+  const byId = new Map();
+  for (const m of messages) {
+    byId.set(m.id, m);
+  }
+
+  const starred = [];
+  for (const m of messages) {
+    if (!m.hasStar) continue;
+    const replyMsg = m.replyToMsgId ? byId.get(m.replyToMsgId) : null;
+    starred.push({
       ...m,
-      replyToText:
-        m.replyToMsgId && byId.has(m.replyToMsgId)
-          ? byId.get(m.replyToMsgId).text
-          : null,
-    }));
+      replyToText: replyMsg ? replyMsg.text : null,
+    });
+  }
 
   fs.mkdirSync(args.outDir, { recursive: true });
 

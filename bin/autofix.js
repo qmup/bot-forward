@@ -12,18 +12,20 @@ const {
   fetchFallbackMatchesForPicks,
   findMatchForPick,
 } = require("../src/picks/livescore");
-const { findUnparsedStarredLines } = require("../src/picks/parser");
+const {
+  HAS_RATING_SYMBOL_RE,
+  findUnparsedStarredLines,
+  teamsMatch,
+} = require("../src/picks/parser");
 const {
   MAX_AUTOFIX_ATTEMPTS,
   loadState,
-  getPendingPicks,
   getUnparsedMessages,
   recordParsedEvents,
-  recordUnparsedMessage,
-  promoteNewlyParsedMessages,
+  recordUnparsedMessages,
   loadAutofixLedger,
   saveAutofixLedger,
-  recordAutofixAttempt,
+  recordAutofixAttempts,
 } = require("../src/picks/store");
 
 const ROOT_DIR = path.join(__dirname, "..");
@@ -142,7 +144,7 @@ function isPickAlreadyGradedInTelegram(pick, forwardedMessageIds, history, teams
     }
   }
 
-  const pickMs = pick.date ? new Date(pick.date).getTime() : 0;
+  const pickMs = pick.date ? Date.parse(pick.date) : 0;
   for (const gm of history.gradedMatches) {
     if (pickMs && gm.dateMs) {
       const diffHours = (gm.dateMs - pickMs) / 3600000;
@@ -173,9 +175,13 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
     return { recoveredUnparsed: 0, recoveredPicks: 0 };
   }
 
-  const { teamsMatch } = require("../src/picks/parser");
   const nowMs = now.getTime();
-  const ledger = await loadAutofixLedger(now);
+  const [ledger, store, existingUnparsed] = await Promise.all([
+    loadAutofixLedger(now),
+    loadState(),
+    getUnparsedMessages(now),
+  ]);
+
   if (!ledger._deployedAt && !dryRun) {
     // Baseline starts 12 hours before first activation to catch recent today's picks without ancient history
     ledger._deployedAt = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
@@ -183,13 +189,9 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
   }
 
   const baselineMs = ledger._deployedAt
-    ? new Date(ledger._deployedAt).getTime()
+    ? Date.parse(ledger._deployedAt)
     : nowMs - 24 * 60 * 60 * 1000;
 
-  const [store, existingUnparsed] = await Promise.all([
-    loadState(),
-    getUnparsedMessages(now),
-  ]);
   const existingUnparsedIds = new Set(existingUnparsed.map((u) => u.id));
   const gradedSet = new Set(store.graded);
   const pendingKeys = new Set(store.pending.map((p) => p.dedupeKey));
@@ -204,19 +206,34 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
 
   try {
     await client.connect();
-    const sourceMsgs = await client.getMessages(config.SOURCE_GROUP_ID, {
-      limit: 40,
-    });
+
+    const [sourceMsgs, ...targetMsgLists] = await Promise.all([
+      client.getMessages(config.SOURCE_GROUP_ID, { limit: 40 }),
+      ...config.TARGETS.map((target) =>
+        client.getMessages(target, { limit: 80 }).catch(() => [])
+      ),
+    ]);
 
     const targetMsgsByTarget = {};
-    for (const target of config.TARGETS) {
-      try {
-        targetMsgsByTarget[String(target)] = await client.getMessages(target, {
-          limit: 80,
-        });
-      } catch {
-        targetMsgsByTarget[String(target)] = [];
+    const targetIndexes = [];
+    for (let i = 0; i < config.TARGETS.length; i += 1) {
+      const key = String(config.TARGETS[i]);
+      const msgs = targetMsgLists[i] || [];
+      targetMsgsByTarget[key] = msgs;
+
+      const exactByText = new Map();
+      const trimmedList = [];
+      for (const m of msgs) {
+        const t = getText(m).trim();
+        if (!t) continue;
+        if (!exactByText.has(t) && m.id) {
+          exactByText.set(t, m.id);
+        }
+        if (m.id) {
+          trimmedList.push({ id: m.id, text: t });
+        }
       }
+      targetIndexes.push({ key, exactByText, trimmedList });
     }
 
     const history = extractTelegramGradingHistory(targetMsgsByTarget);
@@ -224,16 +241,22 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
     function findForwardedIds(sourceText) {
       const trimmed = sourceText.trim();
       const ids = {};
-      for (const target of config.TARGETS) {
-        const key = String(target);
-        const found = (targetMsgsByTarget[key] || []).find((m) => {
-          const t = getText(m).trim();
-          return t && (t === trimmed || t.startsWith(trimmed));
-        });
-        if (found?.id) ids[key] = found.id;
+      for (const { key, exactByText, trimmedList } of targetIndexes) {
+        const exactId = exactByText.get(trimmed);
+        if (exactId) {
+          ids[key] = exactId;
+          continue;
+        }
+        const prefixHit = trimmedList.find((item) => item.text.startsWith(trimmed));
+        if (prefixHit) {
+          ids[key] = prefixHit.id;
+        }
       }
       return ids;
     }
+
+    const newUnparsedEntries = [];
+    const newRecoveredPicks = [];
 
     for (const msg of sourceMsgs) {
       if (!msg || !msg.date) continue;
@@ -241,13 +264,7 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
       if (msgDateMs < baselineMs || nowMs - msgDateMs > STALE_SCAN_MS) continue;
 
       const text = getText(msg);
-      if (!text) continue;
-
-      const forwardedMessageIds = findForwardedIds(text);
-      const alreadyRepliedInTg = Object.entries(forwardedMessageIds).some(
-        ([tKey, fwdId]) =>
-          fwdId && history.gradedReplyTargets.has(`${tKey}:${fwdId}`)
-      );
+      if (!text || !HAS_RATING_SYMBOL_RE.test(text)) continue;
 
       const dateIso = new Date(msgDateMs).toISOString();
       const parsed = findUnparsedStarredLines({
@@ -255,6 +272,14 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
         date: dateIso,
         text,
       });
+
+      if (!parsed.picks.length && !parsed.unparsedLines.length) continue;
+
+      const forwardedMessageIds = findForwardedIds(text);
+      const alreadyRepliedInTg = Object.entries(forwardedMessageIds).some(
+        ([tKey, fwdId]) =>
+          fwdId && history.gradedReplyTargets.has(`${tKey}:${fwdId}`)
+      );
 
       const remainingUnparsedLines = parsed.unparsedLines.filter(
         (l) => !history.handledRawLines.has(l.trim())
@@ -266,18 +291,14 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
         !existingUnparsedIds.has(msg.id) &&
         !ledger[`unparsed:${msg.id}`]
       ) {
-        await recordUnparsedMessage(
-          {
-            id: msg.id,
-            date: dateIso,
-            text,
-            unparsedLines: remainingUnparsedLines,
-            forwardedMessageIds,
-          },
-          now
-        );
+        newUnparsedEntries.push({
+          id: msg.id,
+          date: dateIso,
+          text,
+          unparsedLines: remainingUnparsedLines,
+          forwardedMessageIds,
+        });
         existingUnparsedIds.add(msg.id);
-        recoveredUnparsed += 1;
       }
 
       const missingPicks = parsed.picks.filter(
@@ -288,14 +309,34 @@ async function syncRecentSourceStarredMessages(now = new Date(), { dryRun = fals
           !isPickAlreadyGradedInTelegram(p, forwardedMessageIds, history, teamsMatch)
       );
       if (missingPicks.length > 0) {
-        if (Object.keys(forwardedMessageIds).length) {
-          for (const p of missingPicks) {
+        const hasFwdIds = Object.keys(forwardedMessageIds).length > 0;
+        for (const p of missingPicks) {
+          if (hasFwdIds) {
             p.forwardedMessageIds = { ...forwardedMessageIds };
           }
+          pendingKeys.add(p.dedupeKey);
+          newRecoveredPicks.push(p);
         }
-        const res = await recordParsedEvents({ picks: missingPicks, upgrades: [] });
-        recoveredPicks += res.added;
       }
+    }
+
+    const saveTasks = [];
+    if (newUnparsedEntries.length > 0) {
+      saveTasks.push(
+        recordUnparsedMessages(newUnparsedEntries, now).then((res) => {
+          recoveredUnparsed = res.added || newUnparsedEntries.length;
+        })
+      );
+    }
+    if (newRecoveredPicks.length > 0) {
+      saveTasks.push(
+        recordParsedEvents({ picks: newRecoveredPicks, upgrades: [] }).then((res) => {
+          recoveredPicks = res.added;
+        })
+      );
+    }
+    if (saveTasks.length) {
+      await Promise.all(saveTasks);
     }
   } catch (err) {
     console.warn("Telegram source scan warning:", err?.message || err);
@@ -427,26 +468,42 @@ async function runPrepare({ now = new Date(), dryRun = false } = {}) {
   await syncRecentSourceStarredMessages(now, { dryRun });
 
   // First attempt normal promotion + grading in case matches recently finished
-  await runGradeJob({ now, dryRun, skipAutofixTrigger: true });
+  const gradeRes = await runGradeJob({ now, dryRun, skipAutofixTrigger: true });
 
-  const [pending, unparsed, ledger] = await Promise.all([
-    getPendingPicks(now),
-    getUnparsedMessages(now),
-    loadAutofixLedger(now),
-  ]);
+  const pending = gradeRes.remainingPending || [];
+  const unparsed = gradeRes.unparsed || [];
+  const ledger = gradeRes.autofixLedger || {};
 
-  const candidateDates = [
-    ...pending.map((p) => p.date),
-    ...unparsed.map((u) => u.date),
-  ].filter(Boolean);
-
-  let allMatches = [];
-  if (pending.length || unparsed.length) {
+  let allMatches = gradeRes.allMatches || [];
+  if ((pending.length || unparsed.length) && !allMatches.length) {
+    const candidateDates = [
+      ...pending.map((p) => p.date),
+      ...unparsed.map((u) => u.date),
+    ].filter(Boolean);
     const recent = await fetchRecentMatches(now, candidateDates);
-    const fallback = pending.length
-      ? await fetchFallbackMatchesForPicks(pending, now)
+    const unmatchedPending = pending.filter((p) => !findMatchForPick(p, recent));
+    const fallback = unmatchedPending.length
+      ? await fetchFallbackMatchesForPicks(unmatchedPending, now)
       : [];
-    allMatches = [...recent, ...fallback];
+    allMatches = fallback.length ? [...recent, ...fallback] : recent;
+  } else if (unparsed.length && allMatches.length) {
+    const extraUnparsedDates = unparsed.map((u) => u.date).filter(Boolean);
+    const coveredDays = new Set([
+      new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      now.toISOString().slice(0, 10),
+      ...pending.map((p) => p.date && p.date.slice(0, 10)).filter(Boolean),
+    ]);
+    const missingDates = extraUnparsedDates.filter(
+      (d) => !coveredDays.has(String(d).slice(0, 10))
+    );
+    if (missingDates.length) {
+      const extraRecent = await fetchRecentMatches(now, missingDates);
+      const seen = new Set(allMatches.map((m) => m.id));
+      allMatches = [
+        ...allMatches,
+        ...extraRecent.filter((m) => !seen.has(m.id)),
+      ];
+    }
   }
 
   const issues = findOverdueIssues({
@@ -470,9 +527,10 @@ async function runPrepare({ now = new Date(), dryRun = false } = {}) {
   );
 
   if (!dryRun) {
-    for (const issue of issues) {
-      await recordAutofixAttempt(issue.key, { status: "fixing" }, now);
-    }
+    await recordAutofixAttempts(
+      issues.map((issue) => [issue.key, { status: "fixing" }]),
+      now
+    );
   }
 
   const contextPayload = {
@@ -591,10 +649,13 @@ async function verifyResolvedIssues(context, now = new Date()) {
   }
 
   const recent = await freshLivescore.fetchRecentMatches(now, candidateDates);
-  const fallback = pendingToCheck.length
-    ? await freshLivescore.fetchFallbackMatchesForPicks(pendingToCheck, now)
+  const unmatchedForFallback = pendingToCheck.filter(
+    (p) => !freshLivescore.findMatchForPick(p, recent)
+  );
+  const fallback = unmatchedForFallback.length
+    ? await freshLivescore.fetchFallbackMatchesForPicks(unmatchedForFallback, now)
     : [];
-  const allMatches = [...recent, ...fallback];
+  const allMatches = fallback.length ? [...recent, ...fallback] : recent;
 
   const resolvedKeys = [];
   for (const issue of context.issues || []) {
@@ -637,16 +698,24 @@ async function verifyResolvedIssues(context, now = new Date()) {
     }
   }
 
+  const prefetchedDates = new Set([
+    new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+    now.toISOString().slice(0, 10),
+    ...candidateDates.map((d) => String(d).slice(0, 10)),
+  ]);
+
   return {
     resolvedKeys,
+    allMatches,
+    prefetchedDates,
     freshParser,
     freshJob: require("../src/picks/job"),
     freshStore: require("../src/picks/store"),
   };
 }
 
-async function refreshExistingPendingPicks(freshParser) {
-  const store = await loadState();
+async function refreshExistingPendingPicks(freshParser, freshStore) {
+  const store = await freshStore.loadState();
   let updated = false;
 
   const refreshedPending = store.pending.map((pick) => {
@@ -677,25 +746,8 @@ async function refreshExistingPendingPicks(freshParser) {
   });
 
   if (updated) {
-    if (state.hasRedis()) {
-      await state.setJson("picks:pending", refreshedPending);
-    }
+    await freshStore.savePendingPicks(refreshedPending);
   }
-}
-
-function formatIssueRefTags(issues) {
-  return (issues || [])
-    .map((issue) => {
-      if (issue.kind === "UNPARSED_STARRED_MESSAGE" && issue.message?.id != null) {
-        return `[ref:msg#${issue.message.id}]`;
-      }
-      if (issue.pick?.dedupeKey) {
-        return `[ref:pick#${issue.pick.dedupeKey}]`;
-      }
-      return "";
-    })
-    .filter(Boolean)
-    .join(" ");
 }
 
 async function handleUnresolvedOutcome(context, summary, geminiOutcome, now, { dryRun = false } = {}) {
@@ -826,7 +878,6 @@ async function runFinalize({ now = new Date(), dryRun = false } = {}) {
   // Gate 3: Commit & push to main so Vercel auto-deploys
   const commitMsg = sanitizeCommitMessage(summary?.commitMessage);
   let shortSha = "dry-run";
-  let commitUrl = `https://github.com/${config.githubRepo}`;
 
   if (!dryRun) {
     runGit(["config", "user.name", "Quan"]);
@@ -844,7 +895,6 @@ async function runFinalize({ now = new Date(), dryRun = false } = {}) {
 
     const fullSha = runGit(["rev-parse", "HEAD"]);
     shortSha = fullSha.slice(0, 7);
-    commitUrl = `https://github.com/${config.githubRepo}/commit/${fullSha}`;
     console.log(`Pushed auto-fix commit ${shortSha} to origin/main.`);
   }
 
@@ -854,27 +904,32 @@ async function runFinalize({ now = new Date(), dryRun = false } = {}) {
       now,
       verification.freshParser.findUnparsedStarredLines
     );
-    await refreshExistingPendingPicks(verification.freshParser);
+    await refreshExistingPendingPicks(
+      verification.freshParser,
+      verification.freshStore
+    );
   }
 
   const gradeRes = await verification.freshJob.runGradeJob({
     now,
     dryRun,
     skipAutofixTrigger: true,
+    prefetchedMatches: verification.allMatches,
+    prefetchedDates: verification.prefetchedDates,
   });
 
   if (!dryRun) {
-    for (const key of verification.resolvedKeys) {
-      await verification.freshStore.recordAutofixAttempt(
+    await verification.freshStore.recordAutofixAttempts(
+      verification.resolvedKeys.map((key) => [
         key,
         {
           status: "fixed",
           commitSha: shortSha,
           incrementAttempt: false,
         },
-        now
-      );
-    }
+      ]),
+      now
+    );
   }
 
   // Step 5: Send concise summary + deploy notification to Minh Quân (@doom_victor_von)
@@ -1335,19 +1390,9 @@ async function main() {
   throw new Error(`Unknown autofix subcommand "${mode}" (expected "prepare", "apply-gemini", "finalize", or "merge-store")`);
 }
 
-if (require.main === module) {
-  main()
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error("Autofix error:", err?.stack || err?.message || err);
-      process.exit(1);
-    });
-}
-
-module.exports = {
-  ALLOWED_FILES,
-  sanitizeIssueForLlm,
-  sanitizeCommitMessage,
-  runPrepare,
-  runFinalize,
-};
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error("Autofix error:", err?.stack || err?.message || err);
+    process.exit(1);
+  });
