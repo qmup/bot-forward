@@ -82,6 +82,7 @@ const OU_VI_FEW_RE = /^ít\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i;
 const OU_VI_MANY_RE = /^nhiều\s+bàn(?:\s+thắng)?(?:\s+(.+))?$/i;
 const DRAW_1X2_RE = /^hoà\s+châu\s+âu(?:\s+(.+))?$/i;
 const NO_GOALS_ET_RE = /^ko\s+có\s+bàn\s+thắng\s+hiệp\s+phụ(?:\s+(.+))?$/i;
+const KHAN_HIEM_RE = /^khan\s+hiếm\s+bàn\s+thắng(?:\s+(.+))?$/i;
 
 const HANDICAP_RE =
   /^(.+?)\s+([+-]\s*(?:\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?))$/;
@@ -383,6 +384,9 @@ function parsePickLineWithMeta(line, msg, headerInfo) {
     pickType = "GOALS_UNDER";
     goalLine = 0.5;
     period = "ET";
+    inlineMatchTeams = extractInlineMatchTeams(m[1] || afterRatingRaw);
+  } else if ((m = KHAN_HIEM_RE.exec(cleanedBefore))) {
+    pickType = "GOALS_UNDER";
     inlineMatchTeams = extractInlineMatchTeams(m[1] || afterRatingRaw);
   } else if ((m = HANDICAP_RE.exec(cleanedBefore))) {
     // 2. Team-based picks
